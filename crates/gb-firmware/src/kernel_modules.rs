@@ -40,7 +40,7 @@ fn versions(bytes: &[u8]) -> Result<BTreeMap<String, u32>> {
         "invalid ARM64 modversion record array"
     );
     let mut out = BTreeMap::new();
-    for entry in bytes.chunks_exact(64) {
+    for entry in bytes.as_chunks::<64>().0 {
         let crc = u64::from_le_bytes(entry[..8].try_into()?);
         ensure!(crc <= u32::MAX.into(), "module CRC exceeds 32 bits");
         ensure!(
@@ -65,12 +65,11 @@ fn extended_versions(crcs: &[u8], names: &[u8]) -> Result<BTreeMap<String, u32>>
     );
     let mut remaining = names;
     let mut out = BTreeMap::new();
-    for crc in crcs.chunks_exact(4) {
+    for crc in crcs.as_chunks::<4>().0 {
         let symbol = name(remaining)?;
         remaining = &remaining[symbol.len() + 1..];
         ensure!(
-            out.insert(symbol, u32::from_le_bytes(crc.try_into()?))
-                .is_none(),
+            out.insert(symbol, u32::from_le_bytes(*crc)).is_none(),
             "duplicate extended module version symbol"
         );
     }

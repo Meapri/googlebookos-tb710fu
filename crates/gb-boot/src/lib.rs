@@ -261,7 +261,7 @@ fn args(text: &str) -> Result<Vec<String>> {
     ];
     let mut seen = BTreeSet::new();
     let mut result = Vec::new();
-    for pair in fields.chunks_exact(2) {
+    for pair in fields.as_chunks::<2>().0 {
         ensure!(
             allowed.contains(&pair[0]) && seen.insert(pair[0]),
             "unsupported/duplicate boot argument"

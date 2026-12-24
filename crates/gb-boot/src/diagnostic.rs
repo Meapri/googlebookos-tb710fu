@@ -288,7 +288,7 @@ fn pack_args(text: &str) -> Result<Vec<String>> {
     );
     let mut seen = BTreeSet::new();
     let mut result = Vec::new();
-    for p in fields.chunks_exact(2) {
+    for p in fields.as_chunks::<2>().0 {
         ensure!(
             [
                 "--header_version",
