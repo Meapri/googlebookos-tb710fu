@@ -1,0 +1,72 @@
+# Retail Lenovo Yoga Tab 12 GB (TB710FU) with the official Keyboard Pack, Tab Pen
+# Pro, Bluetooth audio and USB-C display output.
+#
+# Nothing in this file was measured on this unit. Results from the 8 GB unit in
+# lenovo-tb710fu.toml are cited as evidence only:
+#   assumption    = inherited value, not checked on this unit
+#   user_reported = stated by the owner, not measured
+#   unknown       = no result for this unit, even if the 8 GB unit passed
+# Promote a fact to "observed" only with a capture from this tablet
+# (scripts/capture-stock-baseline.sh, scripts/verify-12gb-peripherals.sh).
+schema_version = 1
+external_prerequisites = [
+  "Lenovo TB710FU stock firmware and a tested recovery procedure",
+  "Mica donor firmware, configured image tools and authorized signing keys",
+  "Stock ZUI peripheral baseline captured on this 12 GB unit before flashing",
+  "Confirmation that this unit runs the ZUI_17.5.04.059_260327_ROW stock base with slot A active",
+  "Alpha 1 names 8 GB RAM as its supported hardware; 12 GB operation is unqualified"
+]
+
+[device]
+codename = "TB710FU"
+manufacturer = { status = "assumption", value = "LENOVO", evidence = "Observed on the 8 GB unit; confirm with this unit's build properties." }
+architecture = { status = "assumption", value = "aarch64", evidence = "Observed on the 8 GB unit; confirm with this unit's kernel." }
+soc_vendor = { status = "assumption", value = "qualcomm", evidence = "Observed on the 8 GB unit; Lenovo PSREF lists Snapdragon 8 Gen 3 for the Yoga Tab." }
+soc_model = { status = "assumption", value = "SM8650Q", evidence = "Observed on the 8 GB unit; Lenovo PSREF writes the part as QCM8650Q. Confirm with ro.soc.model." }
+base_android = { status = "assumption", value = 16, evidence = "Android 16 is the base the port requires; the version installed on this unit has not been read." }
+
+[firmware]
+input = "../inputs/tb710fu-stock"
+completeness = "partition_subset"
+preserve_partitions = ["boot", "init_boot", "vendor_boot", "vendor", "odm", "system_dlkm", "vendor_dlkm", "odm_dlkm", "dtbo", "modem", "abl", "persist", "metadata"]
+
+[boot]
+bootloader_locked = { status = "unknown", evidence = "Read ro.boot.vbmeta.device_state on this unit." }
+strategy = { status = "assumption", value = "edl", evidence = "Used on the 8 GB unit; EDL access with the matching programmer is untested here." }
+test_key_acceptance = { status = "unknown", evidence = "The 8 GB unit booted development-signed builds. That is not a guarantee for this unit." }
+rollback_requirement = { status = "unknown", evidence = "Read this unit's AVB metadata and rollback locations before preparing images." }
+
+[features]
+# Owner-stated configuration.
+memory_12gb = { status = "user_reported", value = true, evidence = "Owner describes a retail 12 GB unit; confirm with MemTotal in the stock baseline." }
+
+# Peripherals this bring-up covers.
+pogo_keyboard = { status = "unknown", evidence = "Lenovo PSREF lists a 3-point pogo connector for the Keyboard Pack; driver and bus are not identified." }
+pogo_touchpad = { status = "unknown", evidence = "Not tested; PSREF does not describe the touchpad." }
+keyboard_attach_detach = { status = "unknown" }
+hall_lid_switch = { status = "unknown", evidence = "Lenovo PSREF lists a Hall sensor; switch events are not tested." }
+stylus = { status = "unknown", evidence = "Tab Pen Pro hover, pressure and tilt are not tested; untested on the 8 GB unit too." }
+stylus_bluetooth_buttons = { status = "unknown", evidence = "Double-tap and haptics are advertised features; how the pen reports them is not identified." }
+stylus_charging = { status = "unknown" }
+bluetooth_pairing = { status = "unknown", evidence = "Not fully tested on the 8 GB unit either." }
+bluetooth_audio = { status = "unknown", evidence = "Not fully tested on the 8 GB unit either." }
+external_display = { status = "unknown", evidence = "Lenovo PSREF lists USB-C DP-Out; not tested under Googlebook OS." }
+external_display_audio = { status = "unknown" }
+suspend_resume = { status = "unknown", evidence = "Not fully tested on the 8 GB unit either." }
+
+# Passed or reported on the 8 GB unit; no result exists for this one.
+camera = { status = "unknown", evidence = "Reported working on the 8 GB unit; not tested here." }
+microphone = { status = "unknown", evidence = "Reported working on the 8 GB unit; not tested here." }
+speaker = { status = "unknown", evidence = "Passed earlier tests on the 8 GB unit; not tested here." }
+wifi = { status = "unknown", evidence = "Passed earlier tests on the 8 GB unit; not tested here." }
+usb_adb = { status = "unknown", evidence = "Worked on the 8 GB unit; not tested here." }
+sensors = { status = "unknown", evidence = "Passed earlier event-delivery tests on the 8 GB unit; not tested here." }
+desktop_mode = { status = "unknown", evidence = "Boots on the 8 GB unit; not tested here." }
+touchscreen = { status = "unknown", evidence = "Reported working on the 8 GB unit; not tested here." }
+terminal_vm = { status = "unknown", evidence = "Runs with 2 GiB on the 8 GB unit; not tested here." }
+terminal_reset_memory_policy = { status = "unknown", evidence = "Verified on the 8 GB unit; not tested here." }
+phone_link = { status = "unknown", evidence = "Known not to find the peer phone on the 8 GB unit; not tested here." }
+guest_vulkan_acceleration = { status = "unknown", evidence = "Limited tests passed on the 8 GB unit; not tested here." }
+
+[graphics]
+guest_image_import_format = { status = "assumption", value = 875708993, evidence = "DRM ABGR8888 observed on the 8 GB unit; not tested here." }
