@@ -1,0 +1,106 @@
+--- a/tests/gunyah_runtime_share.c
++++ b/tests/gunyah_runtime_share.c
+@@ -95,7 +95,36 @@
+ 	pool = (struct ghsm_bind_ram_pool){.vm_fd = 11, .flags = 1, .memory_size = GHSM_POOL_WINDOW_512};
+ 	assert(!gb_share_ioctl(NULL, GHSM_BIND_RAM_POOL, (unsigned long)&pool));
+ 	assert(pool.available_2m == 771 && pool.served_2m == 253 && pool.held_2m == 1024);
+-	assert(pool_controls == 6 && !shares && !reclaims);
++	pool = (struct ghsm_bind_ram_pool){.vm_fd = 11, .flags = 1, .memory_size = GHSM_POOL_WINDOW_4096};
++	assert(!gb_share_ioctl(NULL, GHSM_BIND_RAM_POOL, (unsigned long)&pool));
++	assert(pool.available_2m == 3 && pool.served_2m == 2045 && pool.held_2m == 2048);
++	assert(pool_controls == 7 && !shares && !reclaims);
++	_Static_assert(sizeof(struct ghsm_ram_pool_info) == 32, "POOL INFO ABI");
++	_Static_assert(GHSM_QUERY_RAM_POOL == 0xc0204719, "POOL INFO ioctl");
++	struct ghsm_ram_pool_info info = {};
++	assert(gb_share_ioctl(NULL, GHSM_QUERY_RAM_POOL, 0) == -EFAULT);
++	for (int i = 0; i < 6; i++) {
++		struct ghsm_ram_pool_info bad = {};
++		switch (i) {
++		case 0: bad.flags = 1; break;
++		case 1: bad.capacity_2m = 1; break;
++		case 2: bad.available_2m = 1; break;
++		case 3: bad.held_2m = 1; break;
++		case 4: bad.max_window = 1; break;
++		case 5: bad.reserved = 1; break;
++		}
++		assert(gb_share_ioctl(NULL, GHSM_QUERY_RAM_POOL, (unsigned long)&bad) == -EINVAL);
++	}
++	assert(!pool_queries);
++	pool_result = -EOPNOTSUPP;
++	assert(gb_share_ioctl(NULL, GHSM_QUERY_RAM_POOL, (unsigned long)&info) == -EOPNOTSUPP);
++	pool_result = 0; copy_out_fail = true;
++	assert(gb_share_ioctl(NULL, GHSM_QUERY_RAM_POOL, (unsigned long)&info) == -EFAULT);
++	copy_out_fail = false;
++	assert(!gb_share_ioctl(NULL, GHSM_QUERY_RAM_POOL, (unsigned long)&info));
++	assert(info.capacity_2m == 2048 && info.available_2m == 2047 && info.held_2m == 2048 &&
++	       info.max_window == GHSM_POOL_WINDOW_4096 && !info.flags && !info.reserved);
++	assert(pool_queries == 3 && pool_controls == 7 && !shares && !reclaims);
+ 	_Static_assert(sizeof(struct ghsm_pin_ram_window) == 32, "WINDOW PIN ABI");
+ 	_Static_assert(GHSM_PIN_RAM_WINDOW == 0xc0204718, "WINDOW PIN ioctl");
+ 	struct ghsm_pin_ram_window pin = {.vm_fd = 11, .memory_size = GHSM_POOL_WINDOW_512,
+@@ -142,8 +171,8 @@
+ 		assert(!allocations && !pinned && !mm1.locked && !gb_window_pin.vm);
+ 	}
+ 	gup_result = -99999;
+-	for (int i = 0; i < 2; i++) {
+-		pin.memory_size = i ? GHSM_POOL_WINDOW_2048 : GHSM_POOL_WINDOW_512;
++	for (int i = 0; i < 3; i++) {
++		pin.memory_size = i == 2 ? GHSM_POOL_WINDOW_4096 : i ? GHSM_POOL_WINDOW_2048 : GHSM_POOL_WINDOW_512;
+ 		copy_out_fail = i == 0;
+ 		assert(gb_share_ioctl(NULL, GHSM_PIN_RAM_WINDOW, (unsigned long)&pin) == (i ? 0 : -EFAULT));
+ 		copy_out_fail = false;
+@@ -159,6 +188,26 @@
+ 	}
+ 	vm.vm_status = GH_RM_VM_STATUS_RUNNING;
+ 	struct ghsm_share_blob b = request(1), invalid;
++	/* The larger VM budget follows the pinned4090MiB window, and no other VM.
++	 * A2042MiB window keeps the original budget exactly.
++	 */
++	for (int i = 0; i < 2; i++) {
++		u64 budget = i ? GB_SHARE_VM_BYTES_4096 : GB_SHARE_VM_BYTES;
++		assert(budget == ((i ? 4ULL : 2ULL) << 30) + SZ_64M);
++		vm.vm_status = GH_RM_VM_STATUS_NO_STATE;
++		pin.memory_size = i ? GHSM_POOL_WINDOW_4096 : GHSM_POOL_WINDOW_2048;
++		pin.pinned_pages = 0;
++		assert(!gb_share_ioctl(NULL, GHSM_PIN_RAM_WINDOW, (unsigned long)&pin));
++		vm.vm_status = GH_RM_VM_STATUS_RUNNING;
++		struct gh_vm unbound = {};
++		assert(gb_share_vm_limit(&unbound) == GB_SHARE_VM_BYTES);
++		assert(gb_share_vm_limit(&vm) == budget);
++		model_mapping(&vm, 900, 1ULL << 40, budget - b.memory_size);
++		assert(!share(&b)); assert(!unshare(b.label));
++		model_mapping(&vm, 901, 1ULL << 41, PAGE_SIZE);
++		assert(share(&b) == -E2BIG); teardown_model();
++	}
++	pin.pinned_pages = 0;
+ 	/* A late firmware failure must retain both the parcel and window pins
+ 	 * until normal VM teardown. Never expose an early userspace unpin API.
+ 	 */
+--- a/tests/gunyah_runtime_share_mock.h
++++ b/tests/gunyah_runtime_share_mock.h
+@@ -112,14 +112,22 @@
+ 				u32 *avail, u32 *served, u32 *held)
+ {
+ 	(void)vm;
+-	assert(bytes == (506ULL << 20) || bytes == (2042ULL << 20));
++	assert(bytes == (506ULL << 20) || bytes == (2042ULL << 20) || bytes == (4090ULL << 20));
+ 	pool_controls++;
+ 	if (pool_result) return pool_result;
+ 	*served = query ? bytes >> 21 : 0;
+-	*avail = 1024 - *served;
+-	*held = 1024;
++	*held = bytes == (4090ULL << 20) ? 2048 : 1024;
++	*avail = *held - *served;
+ 	return 0;
+ }
++static int pool_queries;
++static int gb_gunyah_pool_info(u32 *capacity, u32 *avail, u32 *held, u64 *max_window)
++{
++	pool_queries++;
++	if (pool_result) return pool_result;
++	*capacity = 2048; *avail = 2047; *held = 2048; *max_window = 4090ULL << 20;
++	return 0;
++}
+ struct gh_userspace_memory_region {
+ 	u32 label, flags;
+ 	u64 guest_phys_addr, memory_size, userspace_addr;

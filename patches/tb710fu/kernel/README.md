@@ -10,6 +10,9 @@ The patches cover:
 - Gunyah allocation bookkeeping, shared IRQ eventfds and PCI layout compatibility.
 - Runtime memory sharing, VM-owned page pinning and the guest handoff interface.
 - A bounded 2 GiB reserve pool and reclaim during periods with no active VM.
+  A draft for a 4 GiB pool on 12 GB units is in
+  [`gunyah-terminal-4g.patch`](gunyah-terminal-4g.patch); see the
+  [memory policy](../terminal/memory-policy.md) before using it.
 - UDMABUF support and Android 6.1 driver fixes for the graphics path.
 - Optional VM-stage and memory diagnostics.
 

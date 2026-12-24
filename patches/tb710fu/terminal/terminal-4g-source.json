@@ -1,0 +1,75 @@
+{
+  "schema_version": 1,
+  "status": "draft_not_adopted",
+  "scope": "Opt-in 4096 MiB Terminal: reserve pool, runtime window, VMM and shim limits. Kernel, VMM and shim must ship together.",
+  "runtime_verified": false,
+  "kernel_build_verified": false,
+  "vmm_build_verified": false,
+  "device_contacted": false,
+  "patches": {
+    "patches/tb710fu/kernel/gunyah-terminal-4g.patch": {
+      "sha256": "a4982ad83b5441bb9fbc9027be073f9368f659ad650f420377f174a914bd9653",
+      "files": {
+        "drivers/virt/gunyah/gb-runtime-share.c": {
+          "retained_source": "patches/tb710fu/kernel/gb-runtime-share.c",
+          "before_sha256": "8389786ab7858cdc289e19bb3d522b9212930ed01bdd94712bf14982416adb95",
+          "after_sha256": "b39df436336e179eaf10dbeb94544bcb7add48ebf3735386ce36823a02576748"
+        },
+        "drivers/virt/gunyah/gb-runtime-share.h": {
+          "retained_source": "patches/tb710fu/kernel/gb-runtime-share.h",
+          "before_sha256": "0c1cbb82ef13ce2b6fc603afbe65d0285cd22db24303735b209e188a45ef11d1",
+          "after_sha256": "f3e9b757b6a761fdfef50f49147407a0f4b7781de09cdf9d7fd990fd1d465a0b"
+        },
+        "drivers/virt/gunyah/gb-ram-pool.c": {
+          "retained_source": "patches/tb710fu/kernel/gb-ram-pool.c",
+          "before_sha256": "d4e7eba49e8d920e96995a393a32d40c08f04f7859c119d5aed87fcb793ed8f8",
+          "after_sha256": "7f29d3828a46504754a69a4c3f747e26a5f37f5ea1382d18dc52c1912d1779be"
+        },
+        "include/linux/gb-gunyah-pool.h": {
+          "retained_source": "patches/tb710fu/kernel/gb-gunyah-pool.h",
+          "before_sha256": "866dc5defaa81ea9415c246b4105715e53c386640bb27a44c1b8d2b05d6ec5b0",
+          "after_sha256": "3e01d1ca36085af440905caff6311e4d6cc5feb64d1412726b83bd13d2dcb63a"
+        }
+      }
+    },
+    "patches/tb710fu/kernel/gunyah-terminal-4g-model.patch": {
+      "sha256": "2e3cd535d7d45986d0ff63fe748b13fbd005507376ec79e24bfd1ce47df10b63",
+      "files": {
+        "tests/gunyah_runtime_share.c": {
+          "retained_source": "tests/gunyah_runtime_share.c",
+          "before_sha256": "07207ac44081e17bc0251e68a49a527296e0fa2270e4a367e47f180383befc1d",
+          "after_sha256": "283d288f6fc8ef15e9452f5b627ac6f81977829bcf959c0b7bae022a1c6821af"
+        },
+        "tests/gunyah_runtime_share_mock.h": {
+          "retained_source": "tests/gunyah_runtime_share_mock.h",
+          "before_sha256": "136a07b349f395282b79dc5503dfcd8994dd686443c6bd46d1db1fd9aebe6c24",
+          "after_sha256": "70422b43431c41c1bd968c57fa4cee6b69a35b16015086bf9eb53d46e216baae"
+        }
+      }
+    },
+    "patches/tb710fu/crosvm/terminal-4g.patch": {
+      "sha256": "91952b04c29db422e4bde387c88446317afacbb76148d858dbdaa8c5240a168f",
+      "files": {
+        "hypervisor/src/gunyah/ram_pool.rs": {
+          "retained_source": "patches/tb710fu/crosvm/ram_pool.rs",
+          "before_sha256": "99ab6c679bedb6106a2e5ccc5ad4c346c85ae50dd6181f494280e9019e9d2d14",
+          "after_sha256": "52959f762520f0f633dc5e1d31eb65c133e7d6164f5e0f6de0ee2f3ada704b9e"
+        },
+        "hypervisor/src/gunyah/runtime_parcel_plan.rs": {
+          "retained_source": "patches/tb710fu/crosvm/runtime_parcel_plan.rs",
+          "before_sha256": "efcdead9fd571d9899c960697418c654efbefb75e9a78a7272785962721c66f5",
+          "after_sha256": "a737e35dfb49c9f027c37de446c0f4e98339eba5f515ce75a736fcc9a649eda4"
+        },
+        "hypervisor/src/gunyah/shim_abi.rs": {
+          "retained_source": "patches/tb710fu/crosvm/shim_abi_v4.rs",
+          "before_sha256": "f6e41d1e97749dfe3d3a016a2e7e17ea210f0100805e42077a87fa5b93fbe779",
+          "after_sha256": "8ee02b55b3adb9fd5ac84698fc9d02216a3707a59a7ae50515bfcf59743485b3"
+        },
+        "droidvm-shim/src/main.rs": {
+          "retained_source": null,
+          "note": "Upstream file is not retained here. Context and position come from streamed-parcel-acceptance-v4.patch."
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,124 @@
+--- a/hypervisor/src/gunyah/ram_pool.rs
++++ b/hypervisor/src/gunyah/ram_pool.rs
+@@ -4,10 +4,10 @@
+ use std::io;
+ use std::os::unix::io::AsRawFd;
+ 
+-const WINDOWS: [u64; 2] = [506 << 20, 2042 << 20];
++const WINDOWS: [u64; 3] = [506 << 20, 2042 << 20, 4090 << 20];
+ #[cfg(test)]
+ const WINDOW_BYTES: u64 = WINDOWS[1];
+-const MAX_PAGES: u32 = 1024; // pool2GiB maximum, units of2MiB
++const MAX_PAGES: u32 = 2048; // pool4GiB maximum, units of2MiB
+ const CONTROL: libc::c_ulong = 0xc0204717;
+ const PIN_WINDOW: libc::c_ulong = 0xc0204718;
+ 
+@@ -200,6 +200,20 @@
+     }
+ 
+     #[test]
++    fn four_gib_window_needs_2045_pages_and_smaller_windows_accept_its_pool() {
++        let bind = Request { vm_fd: 11, memory_size: WINDOWS[2], available_2m: 2045,
++            held_2m: 2048, served_2m: 3, ..Request::default() };
++        assert!(receipt(&bind, 11, WINDOWS[2], false).is_ok());
++        let short = Request { available_2m: 2044, ..bind };
++        assert!(receipt(&short, 11, WINDOWS[2], false).is_err());
++        let query = Request { flags: 1, available_2m: 3, served_2m: 2045, ..bind };
++        assert_eq!(receipt(&query, 11, WINDOWS[2], true).unwrap().served_2m, 2045);
++        // The earlier1024-page bound refused every window of an upgraded pool.
++        let small = Request { memory_size: WINDOWS[1], available_2m: 2048, served_2m: 0, ..bind };
++        assert!(receipt(&small, 11, WINDOWS[1], false).is_ok());
++    }
++
++    #[test]
+     fn bad_scope_never_opens_a_device() {
+         assert_eq!(
+             control(-1, WINDOW_BYTES, false).unwrap_err().kind(),
+--- a/hypervisor/src/gunyah/runtime_parcel_plan.rs
++++ b/hypervisor/src/gunyah/runtime_parcel_plan.rs
+@@ -4,6 +4,9 @@
+ 
+ //! Bounded adaptive parcel scheduling. No firmware or memory ownership operations.
+ const UNIT: u64 = 2 << 20;
++/// Whole window, matching the shim's byte budget. One parcel stays within the
++/// kernel's separate 2 GiB bound.
++const MAX_WINDOW: u64 = 4 << 30;
+ 
+ #[derive(Debug, PartialEq, Eq)]
+ pub enum PlanError {
+@@ -22,7 +25,7 @@
+ 
+ impl ParcelPlan {
+     pub fn new(total: u64, preferred: u64, slots: usize) -> Result<Self, PlanError> {
+-        if total == 0 || total > (2 << 30) || total % UNIT != 0
++        if total == 0 || total > MAX_WINDOW || total % UNIT != 0
+             || preferred < UNIT || preferred > (2 << 30) || preferred % UNIT != 0
+             || slots == 0
+         {
+@@ -109,14 +112,41 @@
+         assert_eq!(plan.count(), 43);
+     }
+ 
++    /// Parcels used when the kernel accepts nothing larger than `limit`.
++    fn drain(limit: u64) -> Result<usize, PlanError> {
++        let mut plan = ParcelPlan::new(4090 << 20, 64 << 20, 1024)?;
++        let mut covered = 0;
++        while let Some((offset, length)) = plan.request()? {
++            assert_eq!(offset, covered);
++            if length > limit {
++                assert!(plan.split_refused()?);
++            } else {
++                covered += length;
++                plan.accepted()?;
++            }
++        }
++        assert_eq!(covered, 4090 << 20);
++        Ok(plan.count())
++    }
++
+     #[test]
++    fn four_gib_window_fits_dense_backing_and_refuses_full_scatter() {
++        // A dense64MiB parcel has at most32 spans, far below the kernel's512.
++        assert_eq!(drain(64 << 20), Ok(64));
++        assert_eq!(drain(16 << 20), Ok(256));
++        // 4 MiB is the smallest average that fits the1024-parcel ABI/RM limit.
++        assert_eq!(drain(4 << 20), Ok(1023));
++        assert_eq!(drain(UNIT), Err(PlanError::TooManyParcels));
++    }
++
++    #[test]
+     fn exhausted_slots_and_minimum_refusal_are_terminal() {
+         let mut plan = ParcelPlan::new(4 << 20, UNIT, 1).unwrap();
+         assert!(!plan.split_refused().unwrap());
+         plan.accepted().unwrap();
+         assert_eq!(plan.request(), Err(PlanError::TooManyParcels));
+         assert_eq!(plan.split_refused(), Err(PlanError::TooManyParcels));
+-        for (size, preferred, slots) in [(0, UNIT, 1), (1, UNIT, 1), (UNIT, 1, 1), (UNIT, UNIT, 0), ((2 << 30) + UNIT, UNIT, 1024)] {
++        for (size, preferred, slots) in [(0, UNIT, 1), (1, UNIT, 1), (UNIT, 1, 1), (UNIT, UNIT, 0), (MAX_WINDOW + UNIT, UNIT, 1024), (4 << 20, (2 << 30) + UNIT, 1024)] {
+             assert!(matches!(ParcelPlan::new(size, preferred, slots), Err(PlanError::InvalidWindow)));
+         }
+     }
+--- a/hypervisor/src/gunyah/shim_abi.rs
++++ b/hypervisor/src/gunyah/shim_abi.rs
+@@ -34,6 +34,10 @@
+ /// the resource manager allows per VM, shared with Android's own and not returned until reboot.
+ pub const SHIM_MAX_PARCELS: usize = 1024;
+ 
++/// The most guest RAM the shim accepts in total. This is not a wire field: an older shim refuses
++/// a larger window with an error in the handoff page, so the version does not change.
++pub const SHIM_MAX_WINDOW_BYTES: u64 = 4 << 30;
++
+ /// Offset of the header within the shim image. Offset 0 is the entry branch.
+ pub const SHIM_HEADER_OFFSET: usize = 8;
+ 
+--- a/droidvm-shim/src/main.rs
++++ b/droidvm-shim/src/main.rs
+@@ -260,7 +260,7 @@
+                 die(p.base, "invalid streamed parcel extent")
+             }
+             total = match total.checked_add(p.size) {
+-                Some(v) if v <= (2u64 << 30) => v,
++                Some(v) if v <= SHIM_MAX_WINDOW_BYTES => v,
+                 _ => die(p.size, "streamed window exceeds byte budget"),
+             };
+             match rm.mem_accept(p.handle, p.base, p.size) {

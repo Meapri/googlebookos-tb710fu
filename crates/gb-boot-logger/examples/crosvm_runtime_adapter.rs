@@ -6,6 +6,8 @@ use std::{ffi::OsString, os::unix::process::CommandExt, process::Command};
 mod android_metadata_log;
 #[path = "support/host_image_probe.rs"]
 mod host_image_probe;
+#[path = "support/terminal_memory.rs"]
+mod terminal_memory;
 #[path = "support/venus_gpu.rs"]
 mod venus_gpu;
 
@@ -33,7 +35,7 @@ fn preferred_parcel(args: &[OsString]) -> Result<&'static str, &'static str> {
     {
         return Err("64 MiB parcel diagnostic requires 2048 MiB guest RAM");
     }
-    Ok(if option(args, "--mem")? == Some("2048") {
+    Ok(if matches!(option(args, "--mem")?, Some("2048" | "4096")) {
         "64"
     } else {
         "16"
@@ -135,13 +137,19 @@ fn replace_option(args: &mut [OsString], key: &str, value: &str) {
 struct Adaptation {
     backend_selected: bool,
     reset_default_memory_applied: bool,
+    /// Present only when the original profile requested 4096 MiB.
+    terminal_memory: Option<terminal_memory::Decision>,
     mediated_display: bool,
     readonly_memslots_already_disabled: bool,
     its_allowance_not_implemented_by_gunyah: bool,
     private_venus: bool,
 }
 
-fn adapt(args: &mut Vec<OsString>) -> Result<Adaptation, &'static str> {
+/// `large_memory` runs only for the original profile's 4096 MiB request.
+fn adapt(
+    args: &mut Vec<OsString>,
+    large_memory: impl FnOnce() -> terminal_memory::Decision,
+) -> Result<Adaptation, &'static str> {
     // Only parse a strict contract after finding an exact selected name.
     let candidate = args.iter().enumerate().any(|(i, a)| {
         a.to_str().is_some_and(|a| {
@@ -170,10 +178,14 @@ fn adapt(args: &mut Vec<OsString>) -> Result<Adaptation, &'static str> {
     // device policy in immutable firmware, independent of Android user IDs and
     // app-data seeders. Only the original default VM's exact donor allocation
     // is translated; diagnostic and unrelated VM contracts stay unchanged.
-    let reset_default_memory_applied = name == DEFAULT && memory == "4096";
+    // The request survives only when this host and its reserved pool hold it.
+    let terminal_memory = (name == DEFAULT && memory == "4096").then(large_memory);
+    let reset_default_memory_applied = terminal_memory.is_some_and(|d| !d.four_gib);
     if reset_default_memory_applied {
         replace_option(&mut output, "--mem", "2048");
-    } else if !(memory == "2048" || (name != DEFAULT && memory == "512")) {
+    } else if terminal_memory.is_none()
+        && !(memory == "2048" || (name != DEFAULT && memory == "512"))
+    {
         return Err("selected memory must be 2048 MiB, or 512 MiB for a diagnostic probe");
     }
     if args.iter().any(|a| {
@@ -195,6 +207,7 @@ fn adapt(args: &mut Vec<OsString>) -> Result<Adaptation, &'static str> {
     let mut result = Adaptation {
         backend_selected: true,
         reset_default_memory_applied,
+        terminal_memory,
         ..Adaptation::default()
     };
     if let Some(display) = option(args, "--android-display-service")? {
@@ -377,11 +390,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     if option(&args, "--name").ok().flatten() == Some(DEFAULT) && args.len() <= 1024 {
         android_metadata_log::emit(&display_contract_metadata(&args));
     }
-    let result = adapt(&mut args)?;
-    if result.reset_default_memory_applied {
-        android_metadata_log::emit(
-            "gb-runtime-adapter: reset_default_memory_mib=4096 effective_memory_mib=2048 policy=tb710fu",
-        );
+    let result = adapt(&mut args, terminal_memory::probe)?;
+    if let Some(decision) = result.terminal_memory {
+        android_metadata_log::emit(&format!(
+            "gb-runtime-adapter: reset_default_memory_mib=4096 effective_memory_mib={} policy=tb710fu reason={}",
+            decision.mib(),
+            decision.reason
+        ));
     }
     let parcel = if result.backend_selected {
         preferred_parcel(&args)?
@@ -464,9 +479,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             command.env_remove("DROIDVM_PREPIN_PIPE_FD");
         }
         android_metadata_log::emit(&format!(
-            "gb-runtime-adapter: host_accessible=true readonly_memslots_disabled={} its_unimplemented={} memory_cap_mib=2048 runtime_parcel_mib={} handoff_abi=4 adaptive_min_parcel_mib=2 max_unaccepted_parcels=1",
+            "gb-runtime-adapter: host_accessible=true readonly_memslots_disabled={} its_unimplemented={} memory_cap_mib={} runtime_parcel_mib={} handoff_abi=4 adaptive_min_parcel_mib=2 max_unaccepted_parcels=1",
             result.readonly_memslots_already_disabled,
             result.its_allowance_not_implemented_by_gunyah,
+            result
+                .terminal_memory
+                .map_or(terminal_memory::BASE_MIB, |d| d.mib()),
             parcel
         ));
     }
@@ -479,6 +497,19 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 mod tests {
     use super::*;
     use std::os::unix::ffi::OsStringExt;
+
+    const R2: terminal_memory::Decision = terminal_memory::Decision {
+        four_gib: false,
+        reason: "pool_unreported",
+    };
+    const QUALIFIED: terminal_memory::Decision = terminal_memory::Decision {
+        four_gib: true,
+        reason: "host_and_pool_qualified",
+    };
+    /// Shadows the real function: every case below pins the R2 behavior.
+    fn adapt(args: &mut Vec<OsString>) -> Result<Adaptation, &'static str> {
+        super::adapt(args, || R2)
+    }
 
     #[test]
     fn image_bridge_selection_clears_unrelated_inherited_policies() {
@@ -536,6 +567,7 @@ mod tests {
             ("crosvm_gb-runtime-share-probe-1", "2048", Some("64")),
             ("crosvm_gb-runtime-share-probe-1", "512", Some("16")),
             (DEFAULT, "2048", Some("64")),
+            (DEFAULT, "4096", Some("64")),
         ] {
             let a = vec![
                 format!("--name={name}").into(),
@@ -578,6 +610,47 @@ mod tests {
             let mut configured = args();
             assert!(!adapt(&mut configured).unwrap().reset_default_memory_applied);
             assert_eq!(option(&configured, "--mem").unwrap(), Some("2048"));
+        }
+    }
+    #[test]
+    fn qualified_host_keeps_only_the_original_profiles_4g_request() {
+        for split in [false, true] {
+            let mut fresh = args();
+            if split {
+                fresh.splice(3..4, ["--mem".into(), "4096".into()]);
+            } else {
+                fresh[3] = "--mem=4096".into();
+            }
+            let result = super::adapt(&mut fresh, || QUALIFIED).unwrap();
+            assert!(!result.reset_default_memory_applied && result.backend_selected);
+            assert_eq!(result.terminal_memory, Some(QUALIFIED));
+            assert_eq!(option(&fresh, "--mem").unwrap(), Some("4096"));
+            assert_eq!(preferred_parcel(&fresh).unwrap(), "64");
+        }
+        // Only that request consults the policy, whatever the host could hold.
+        for (name, memory, accepted) in [
+            (DEFAULT, "2048", true),
+            (DEFAULT, "3072", false),
+            (DEFAULT, "8192", false),
+            ("crosvm_gb-runtime-share-probe-1", "4096", false),
+            ("crosvm_gb-runtime-share-probe-1", "512", true),
+            ("another-vm", "4096", true),
+        ] {
+            let mut other = args();
+            other[2] = format!("--name={name}").into();
+            other[3] = format!("--mem={memory}").into();
+            let result = super::adapt(&mut other, || panic!("policy consulted"));
+            assert_eq!(result.is_ok(), accepted, "{name} {memory}");
+            assert_eq!(option(&other, "--mem").unwrap(), Some(memory));
+        }
+        // A qualified host does not relax any other part of the contract.
+        for extra in ["--mem=4096", "--protected-vm", "--hypervisor=kvm"] {
+            let mut invalid = args();
+            invalid[3] = "--mem=4096".into();
+            invalid.push(extra.into());
+            let original = invalid.clone();
+            assert!(super::adapt(&mut invalid, || QUALIFIED).is_err());
+            assert_eq!(invalid, original);
         }
     }
     #[test]
@@ -752,6 +825,7 @@ mod tests {
             Adaptation {
                 backend_selected: true,
                 reset_default_memory_applied: false,
+                terminal_memory: None,
                 mediated_display: false,
                 readonly_memslots_already_disabled: true,
                 its_allowance_not_implemented_by_gunyah: true,

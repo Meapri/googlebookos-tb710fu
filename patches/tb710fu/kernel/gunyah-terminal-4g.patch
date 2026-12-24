@@ -1,0 +1,222 @@
+--- a/drivers/virt/gunyah/gb-runtime-share.c
++++ b/drivers/virt/gunyah/gb-runtime-share.c
+@@ -27,6 +27,11 @@
+  */
+ #define GB_SHARE_MAX_BYTES ((u64)SZ_2G)
+ #define GB_SHARE_VM_BYTES (GB_SHARE_MAX_BYTES + SZ_64M)
++/* Only for the VM that holds a pinned 4090MiB window. A single parcel stays
++ * bounded by GB_SHARE_MAX_BYTES, and the span budgets below do not change:
++ * order9 pool backing needs at most 2045 spans for the whole window.
++ */
++#define GB_SHARE_VM_BYTES_4096 (2 * GB_SHARE_MAX_BYTES + SZ_64M)
+ #define GB_SHARE_MAX_SPANS 512
+ /* Candidate VM-wide dynamic-transfer budget, not a firmware capacity claim. */
+ #define GB_SHARE_VM_SPANS 4096
+@@ -134,17 +139,26 @@
+ 	kfree(m);
+ }
+ 
++/* Caller holds gb_share_lock, which protects gb_window_pin. */
++static u64 gb_share_vm_limit(struct gh_vm *vm)
++{
++	if (gb_window_pin.vm == vm &&
++	    gb_window_pin.npages == GHSM_POOL_WINDOW_4096 >> PAGE_SHIFT)
++		return GB_SHARE_VM_BYTES_4096;
++	return GB_SHARE_VM_BYTES;
++}
++
+ static int gb_share_quota(struct gh_vm *vm, u64 extra)
+ {
+ 	struct gh_vm_mem *m;
+-	u64 total = extra, bytes;
++	u64 total = extra, limit = gb_share_vm_limit(vm), bytes;
+ 
+ 	list_for_each_entry(m, &vm->memory_mappings, list) {
+ 		bytes = (u64)m->npages << PAGE_SHIFT;
+-		if (check_add_overflow(total, bytes, &total) || total > GB_SHARE_VM_BYTES)
++		if (check_add_overflow(total, bytes, &total) || total > limit)
+ 			return -E2BIG;
+ 	}
+-	return total > GB_SHARE_VM_BYTES ? -E2BIG : 0;
++	return total > limit ? -E2BIG : 0;
+ }
+ 
+ static int gb_share_span_quota(struct gh_vm *vm, size_t *total)
+@@ -288,6 +302,7 @@
+ 	struct ghsm_unshare_blob u;
+ 	struct ghsm_bind_ram_pool pool;
+ 	struct ghsm_pin_ram_window pin;
++	struct ghsm_ram_pool_info info;
+ 	u64 end;
+ 	struct gh_vm *vm;
+ 	struct file *vm_file;
+@@ -306,16 +321,14 @@
+ 			return -EFAULT;
+ 		if (pool.flags > 1 || pool.reserved || pool.available_2m ||
+ 		    pool.served_2m || pool.held_2m ||
+-		    (pool.memory_size != GHSM_POOL_WINDOW_512 &&
+-		     pool.memory_size != GHSM_POOL_WINDOW_2048))
++		    !ghsm_pool_window_valid(pool.memory_size))
+ 			return -EINVAL;
+ 		fd = pool.vm_fd;
+ 	} else if (cmd == GHSM_PIN_RAM_WINDOW) {
+ 		if (copy_from_user(&pin, user, sizeof(pin)))
+ 			return -EFAULT;
+ 		if (pin.flags || pin.reserved || pin.pinned_pages ||
+-		    (pin.memory_size != GHSM_POOL_WINDOW_512 &&
+-		     pin.memory_size != GHSM_POOL_WINDOW_2048) ||
++		    !ghsm_pool_window_valid(pin.memory_size) ||
+ 		    !PAGE_ALIGNED(pin.userspace_addr))
+ 			return -EINVAL;
+ 		if (check_add_overflow(pin.userspace_addr, pin.memory_size, &end))
+@@ -323,6 +336,17 @@
+ 		if (!access_ok(u64_to_user_ptr(pin.userspace_addr), pin.memory_size))
+ 			return -EFAULT;
+ 		fd = pin.vm_fd;
++	} else if (cmd == GHSM_QUERY_RAM_POOL) {
++		if (copy_from_user(&info, user, sizeof(info)))
++			return -EFAULT;
++		if (info.flags || info.capacity_2m || info.available_2m ||
++		    info.held_2m || info.max_window || info.reserved)
++			return -EINVAL;
++		ret = gb_gunyah_pool_info(&info.capacity_2m, &info.available_2m,
++					  &info.held_2m, &info.max_window);
++		if (!ret && copy_to_user(user, &info, sizeof(info)))
++			ret = -EFAULT;
++		return ret;
+ 	} else {
+ 		return -ENOTTY;
+ 	}
+--- a/drivers/virt/gunyah/gb-runtime-share.h
++++ b/drivers/virt/gunyah/gb-runtime-share.h
+@@ -26,11 +26,19 @@
+ 
+ /* Our in-tree optional RAM supply, not a stock/OEM ABI. flags0 binds;
+  * flags1 queries this VM's existing binding. Outputs must enter as zero.
+- * The506MiB/2042MiB windows correspond to512MiB/2048MiB guest RAM.
++ * The506MiB/2042MiB/4090MiB windows correspond to512MiB/2048MiB/4096MiB
++ * guest RAM.
+  */
+ #define GHSM_POOL_WINDOW_512 (506ULL << 20)
+ #define GHSM_POOL_WINDOW_2048 (2042ULL << 20)
++#define GHSM_POOL_WINDOW_4096 (4090ULL << 20)
+ 
++static inline bool ghsm_pool_window_valid(__u64 bytes)
++{
++	return bytes == GHSM_POOL_WINDOW_512 || bytes == GHSM_POOL_WINDOW_2048 ||
++	       bytes == GHSM_POOL_WINDOW_4096;
++}
++
+ struct ghsm_bind_ram_pool {
+ 	__s32 vm_fd;
+ 	__u32 flags;
+@@ -56,6 +64,21 @@
+ };
+ #define GHSM_PIN_RAM_WINDOW _IOWR(0x47, 0x18, struct ghsm_pin_ram_window)
+ 
++/* Report the running reserve pool before any VM exists, so userspace can pick
++ * a guest size this kernel can back. Read-only: no binding, page or firmware
++ * state changes. All fields enter as zero. capacity_2m is the accepted target,
++ * not the requested command line; max_window is the largest window it holds.
++ */
++struct ghsm_ram_pool_info {
++	__u32 flags;
++	__u32 capacity_2m;
++	__u32 available_2m;
++	__u32 held_2m;
++	__u64 max_window;
++	__u64 reserved;
++};
++#define GHSM_QUERY_RAM_POOL _IOWR(0x47, 0x19, struct ghsm_ram_pool_info)
++
+ struct gh_vm;
+ void gb_runtime_window_release(struct gh_vm *vm);
+ 
+--- a/drivers/virt/gunyah/gb-ram-pool.c
++++ b/drivers/virt/gunyah/gb-ram-pool.c
+@@ -38,6 +38,8 @@
+ #include "reserve-core/gh_pool.c.inc"
+ #undef gh_page_has_mapping
+ 
++#define GB_POOL_BASE_MIB 2048
++#define GB_POOL_MAX_MIB 4096
+ static unsigned int gb_pool_mib;
+ static bool gb_ready;
+ static DEFINE_MUTEX(gb_bind_lock);
+@@ -50,7 +52,7 @@
+ static int __init gb_pool_size(char *value)
+ {
+ 	unsigned int mib;
+-	if (!kstrtouint(value, 0, &mib) && mib <= 2048 && !(mib & 1))
++	if (!kstrtouint(value, 0, &mib) && mib <= GB_POOL_MAX_MIB && !(mib & 1))
+ 		gb_pool_mib = mib;
+ 	else {
+ 		gb_pool_mib = 0;
+@@ -175,7 +177,7 @@
+ 	struct gh_pool_stats stats;
+ 	if (!READ_ONCE(gb_ready))
+ 		return -EOPNOTSUPP;
+-	if (bytes != GHSM_POOL_WINDOW_512 && bytes != GHSM_POOL_WINDOW_2048)
++	if (!ghsm_pool_window_valid(bytes))
+ 		return -EINVAL;
+ 	mutex_lock(&gb_bind_lock);
+ 	if (!query && !gb_bound_vm) {
+@@ -211,6 +213,24 @@
+ 	return ret;
+ }
+ 
++int gb_gunyah_pool_info(u32 *capacity, u32 *avail, u32 *held, u64 *max_window)
++{
++	struct gh_pool_stats stats;
++	u64 bytes;
++
++	if (!READ_ONCE(gb_ready))
++		return -EOPNOTSUPP;
++	gh_pool_stats_snapshot(&stats);
++	bytes = (u64)stats.want << 21;
++	*capacity = stats.want;
++	*avail = stats.avail;
++	*held = stats.avail + stats.served + stats.released + stats.verify;
++	*max_window = bytes >= GHSM_POOL_WINDOW_4096 ? GHSM_POOL_WINDOW_4096 :
++		      bytes >= GHSM_POOL_WINDOW_2048 ? GHSM_POOL_WINDOW_2048 :
++		      bytes >= GHSM_POOL_WINDOW_512 ? GHSM_POOL_WINDOW_512 : 0;
++	return 0;
++}
++
+ void gb_gunyah_pool_vm_release(struct gh_vm *vm)
+ {
+ 	if (!READ_ONCE(gb_ready))
+@@ -235,6 +255,15 @@
+ 	int n, ret, i, target;
+ 	if (!gb_pool_mib)
+ 		return 0;
++	/* One boot image serves the8GB and12GB units. Without this, the budget
++	 * check below would disable the pool, and Terminal with it, on8GB.
++	 */
++	if (gb_pool_mib > GB_POOL_BASE_MIB &&
++	    ((u64)gb_pool_mib << 20) > ((u64)totalram_pages() << PAGE_SHIFT) / 2) {
++		pr_info("gb-ram-pool-v1: %u MiB exceeds half of RAM; using %u MiB\n",
++			gb_pool_mib, GB_POOL_BASE_MIB);
++		gb_pool_mib = GB_POOL_BASE_MIB;
++	}
+ 	if (PAGE_SHIFT != 12 || num_online_nodes() != 1 || !node_online(0) ||
+ 	    ((u64)gb_pool_mib << 20) > ((u64)totalram_pages() << PAGE_SHIFT) / 2) {
+ 		pr_warn("gb-ram-pool-v1: unsupported geometry/budget; disabled\n");
+--- a/include/linux/gb-gunyah-pool.h
++++ b/include/linux/gb-gunyah-pool.h
+@@ -19,11 +19,15 @@
+ void gb_gunyah_pool_prepare(struct page *page, gfp_t gfp);
+ int gb_gunyah_pool_control(struct gh_vm *vm, u64 bytes, bool query,
+ 			  u32 *avail, u32 *served, u32 *held);
++int gb_gunyah_pool_info(u32 *capacity, u32 *avail, u32 *held, u64 *max_window);
+ void gb_gunyah_pool_vm_release(struct gh_vm *vm);
+ #else
+ static inline int gb_gunyah_pool_control(struct gh_vm *vm, u64 bytes,
+ 		bool query, u32 *avail, u32 *served, u32 *held)
+ { return -EOPNOTSUPP; }
++static inline int gb_gunyah_pool_info(u32 *capacity, u32 *avail, u32 *held,
++		u64 *max_window)
++{ return -EOPNOTSUPP; }
+ static inline void gb_gunyah_pool_vm_release(struct gh_vm *vm) {}
+ #endif
+ #endif

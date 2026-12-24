@@ -217,6 +217,74 @@ mod tests {
         }
     }
     #[test]
+    fn four_gib_geometry_is_exact_beyond_32_bit_byte_counts() -> Result<()> {
+        const GIB4: u64 = 4 << 30;
+        const WINDOW: u64 = 4090 << 20;
+        let record = |bytes: u64, page: u64, spans: u64, largest: u64, compound: u64| {
+            format!(
+                "gh_vm_mgr: {MARKER} label=0 bytes={bytes} pages={} spans={spans} largest_span={largest} compound_pages={compound}",
+                bytes / page
+            )
+        };
+        for (bytes, page, spans, largest) in [
+            // The whole 4 GiB allocation: one span, dense 2 MiB, fully scattered.
+            (GIB4, 4096, 1, GIB4),
+            (GIB4, 4096, 2048, 2 << 20),
+            (GIB4, 4096, GIB4 / 4096, 4096),
+            (GIB4, 16384, 2048, 2 << 20),
+            (GIB4, 65536, 1, GIB4),
+            // The runtime window that excludes the boot and handoff regions.
+            (WINDOW, 4096, 1, WINDOW),
+            (WINDOW, 4096, 2045, 2 << 20),
+            // Two spans, the larger one itself wider than 32 bits.
+            (GIB4 + 4096, 4096, 2, GIB4),
+        ] {
+            let r = inspect(&record(bytes, page, spans, largest, bytes / page))?;
+            let a = &r.allocations[0];
+            assert_eq!(
+                (a.bytes, a.pages, a.base_page_bytes, a.spans, a.largest_span),
+                (bytes, bytes / page, page, spans, largest)
+            );
+            assert_eq!(a.compound_pages, bytes / page);
+            let encoded = serde_json::to_string(&r)?;
+            let decoded: Report = serde_json::from_str(&encoded)?;
+            assert_eq!(decoded.allocations[0].bytes, bytes);
+            assert!(!r.guest_boot_verified);
+        }
+        for (reason, text) in [
+            (
+                "bytes truncated to 32 bits",
+                format!(
+                    "{MARKER} label=0 bytes=0 pages=1048576 spans=1 largest_span=0 compound_pages=0"
+                ),
+            ),
+            (
+                "largest span truncated to 32 bits",
+                record(GIB4 + 4096, 4096, 1, 4096, 0),
+            ),
+            (
+                "spans cannot cover 4 GiB",
+                record(GIB4, 4096, 2047, 2 << 20, 0),
+            ),
+            (
+                "span larger than the allocation",
+                record(GIB4, 4096, 1, GIB4 + 4096, 0),
+            ),
+            (
+                "remaining spans have no pages",
+                record(GIB4, 4096, 2, GIB4, 0),
+            ),
+            (
+                "more compound pages than pages",
+                record(GIB4, 4096, 1, GIB4, GIB4 / 4096 + 1),
+            ),
+            ("unaligned span", record(GIB4, 16384, 1, GIB4 - 4096, 0)),
+        ] {
+            assert!(inspect(&text).is_err(), "{reason}");
+        }
+        Ok(())
+    }
+    #[test]
     fn missing_metrics_and_other_log_formats_do_not_invent_evidence() -> Result<()> {
         let r = inspect("unrelated kernel message")?;
         assert_eq!(r.status, "no_matching_allocation_telemetry");
