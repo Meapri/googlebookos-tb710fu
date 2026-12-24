@@ -6,11 +6,25 @@
 function fail_record() { record_bad=1 }
 function indent(s,p) { p=s;sub(/[^ ].*$/, "", p);return length(p) }
 function spaces(n,s,i) { s="";for(i=0;i<n;i++)s=s" ";return s }
+# owner_user/owner_uid: THIS device's main user and target UID (resolve them with
+# "phone_link_scalar_capture.sh owner"). Android assigns both per installation.
+# Both omitted selects the original development unit, 11/1110128. A failed lookup
+# passed as "" is refused, not replaced by that pin: only a never-assigned AWK
+# variable equals both "" and 0. Test the globals themselves: busybox awk loses
+# that state through a function parameter. User 0 is never an owner under HSUM.
+function bind_owner() {
+    if(owner_user=="" && owner_user==0 && owner_uid=="" && owner_uid==0) { owner_user="11";owner_uid="1110128" }
+    return owner_user ~ /^[1-9][0-9]+$/ && length(owner_user)<=3 && owner_user+0<=214 &&
+        owner_uid ~ /^[1-9][0-9]+$/ && length(owner_uid)<=8 &&
+        int(owner_uid/100000)==owner_user+0 && owner_uid%100000>=10000 && owner_uid%100000<=19999
+}
 BEGIN {
-    package="com.google.ambient.streaming";key="11|com.google.ambient.streaming|1|null|1110128"
+    owner_ok=bind_owner()
+    package="com.google.ambient.streaming";key=owner_user"|"package"|1|null|"owner_uid
+    identity="pkg="package" user=UserHandle{"owner_user"} id=1 tag=null "
     trailer="GB_PHONE_LINK_NOTIFICATION_END_V2 "frame_nonce" "
     state="unknown";producer=-1
-    if(length(frame_nonce)!=32 || frame_nonce !~ /^[0-9a-f]+$/) { framing_bad=1;exit 2 }
+    if(!owner_ok || length(frame_nonce)!=32 || frame_nonce !~ /^[0-9a-f]+$/) { framing_bad=1;exit 2 }
 }
 {
     lines++;bytes+=length($0)+1
@@ -28,12 +42,13 @@ BEGIN {
     if(record_bad)next
     if($0 ~ /^[ ]*NotificationRecord\(/) {
         headers++;own=0;h=indent($0);s=substr($0,h+1)
-        if(s !~ /^NotificationRecord\(0x[0-9a-fA-F]+: pkg=com\.google\.ambient\.streaming user=UserHandle\{11\} id=1 tag=null / || index(s," key="key": Notification(channel=device_link_channel_id ")==0) { fail_record();next }
+        header=s
+        if(!sub(/^NotificationRecord\(0x[0-9a-fA-F]+: /,"",header) || index(header,identity)!=1 || index(s," key="key": Notification(channel=device_link_channel_id ")==0) { fail_record();next }
         records++;if(records!=1) { fail_record();next }
         own=1;field=spaces(h+2);nested=spaces(2*(h+2));extra=nested"    ";phase=0;next
     }
     if(!own)next
-    if($0==field"uid=1110128 userId=11") { uid++;next }
+    if($0==field"uid="owner_uid" userId="owner_user) { uid++;next }
     if($0 ~ /^[ ]*uid=/ && phase==0) { fail_record();next }
     if($0==field"opPkg="package) { op++;next }
     if($0 ~ /^[ ]*opPkg=/ && phase==0) { fail_record();next }

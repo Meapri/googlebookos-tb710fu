@@ -6,7 +6,7 @@ use serde_json::json;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::{Read, Write},
+    io::Write,
     path::Path,
 };
 
@@ -61,7 +61,7 @@ fn bounded(path: &Path, limit: u64) -> Result<Vec<u8>> {
     anyhow::bail!("bounded no-follow reader initially supports Linux");
     #[cfg(target_os = "linux")]
     {
-        use std::os::unix::fs::MetadataExt;
+        use std::{io::Read, os::unix::fs::MetadataExt};
         let opened = file.metadata()?;
         ensure!(
             opened.is_file() && opened.dev() == before.dev() && opened.ino() == before.ino(),

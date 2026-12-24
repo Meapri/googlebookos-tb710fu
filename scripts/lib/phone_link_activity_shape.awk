@@ -19,13 +19,13 @@ function role(token,position, s,n,k) {
     if(index(token,"userId=")==1) {
         user_fields++;s=substr(token,8)
         if(!number(s,214))return "user_id_malformed"
-        if(s=="11") { owner_user_fields++;return "user_id_owner" }
+        if(s==owner_user) { owner_user_fields++;return "user_id_owner" }
         return "user_id_other"
     }
     if(index(token,"uid=")==1) {
         uid_fields++;s=substr(token,5)
         if(!number(s,2147483647))return "uid_malformed"
-        if(s=="1110128") { owner_uid_fields++;return "uid_owner" }
+        if(s==owner_uid) { owner_uid_fields++;return "uid_owner" }
         return "uid_other"
     }
     if(index(token,"displayId=")==1) {
@@ -48,11 +48,23 @@ function role(token,position, s,n,k) {
     if(token ~ /^state=(INITIALIZING|RESUMED|PAUSING|PAUSED|STOPPING|STOPPED|FINISHING|DESTROYING|DESTROYED|RESTARTING_PROCESS)$/)return "known_state"
     unknown++;return "unknown"
 }
+# owner_user/owner_uid: THIS device's main user and target UID (resolve them with
+# "phone_link_scalar_capture.sh owner"). Android assigns both per installation.
+# Both omitted selects the original development unit, 11/1110128. A failed lookup
+# passed as "" is refused, not replaced by that pin: only a never-assigned AWK
+# variable equals both "" and 0. Test the globals themselves: busybox awk loses
+# that state through a function parameter. User 0 is never an owner under HSUM.
+function bind_owner() {
+    if(owner_user=="" && owner_user==0 && owner_uid=="" && owner_uid==0) { owner_user="11";owner_uid="1110128" }
+    return owner_user ~ /^[1-9][0-9]+$/ && length(owner_user)<=3 && owner_user+0<=214 &&
+        owner_uid ~ /^[1-9][0-9]+$/ && length(owner_uid)<=8 &&
+        int(owner_uid/100000)==owner_user+0 && owner_uid%100000>=10000 && owner_uid%100000<=19999
+}
 BEGIN {
     short="com.google.ambient.streaming/.multidevicesync.appcast.receiver.launcher.RemoteAppsLauncherActivity"
     full="com.google.ambient.streaming/com.google.ambient.streaming.multidevicesync.appcast.receiver.launcher.RemoteAppsLauncherActivity"
     trailer="GB_PHONE_LINK_ACTIVITY_SHAPE_END_V1 "frame_nonce" ";producer=-1
-    if(length(frame_nonce)!=32 || frame_nonce !~ /^[0-9a-f]+$/) { bad=1;exit 2 }
+    if(!bind_owner() || length(frame_nonce)!=32 || frame_nonce !~ /^[0-9a-f]+$/) { bad=1;exit 2 }
 }
 {
     lines++;bytes+=length($0)+1

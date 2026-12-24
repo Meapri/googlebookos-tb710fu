@@ -1,10 +1,11 @@
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
+use gb_framework::phone_link_ui_probe::{PhoneLinkOwner, inspect_phone_link_ui_for};
 use std::{io::Read, path::Path};
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     ensure!(
-        args.len() == 3,
-        "usage: phone_link_ui_probe build|inspect INPUT.json NEW_OUTPUT"
+        args.len() == 3 || (args.len() == 5 && args[0] == "inspect"),
+        "usage: phone_link_ui_probe build INPUT.json NEW_OUTPUT\n       phone_link_ui_probe inspect INPUT.json NEW_OUTPUT [MAIN_USER TARGET_UID]"
     );
     let input = Path::new(&args[1]);
     let output = Path::new(&args[2]);
@@ -20,7 +21,14 @@ fn main() -> Result<()> {
             gb_core::open_regular_file(input, std::fs::OpenOptions::new().read(true))?
                 .take(65537)
                 .read_to_string(&mut text)?;
-            let r = gb_framework::phone_link_ui_probe::inspect_phone_link_ui(&text)?;
+            let owner = match args.get(3..5) {
+                Some([user, uid]) => PhoneLinkOwner::new(
+                    user.to_str().context("main user")?.parse()?,
+                    uid.to_str().context("target UID")?.parse()?,
+                )?,
+                _ => PhoneLinkOwner::DEVELOPMENT_UNIT,
+            };
+            let r = inspect_phone_link_ui_for(&text, owner)?;
             let report = serde_json::json!({"schema_version":1,"status":"phone_link_ui_schema_validated",
                 "receipt":r,"external_target_identity_verified":false,"functional_phone_link_verified":false,
                 "framework_cleanup_verified":false,"firmware_written":false});

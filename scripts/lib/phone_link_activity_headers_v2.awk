@@ -1,6 +1,6 @@
 # Full reference-format Phone Link activity header scalar reduction, ON DEVICE.
 # Exactly one target header: running7tokens or not-running8tokens. No NF5 or
-# unknown-extra fallback. Fixed owner11 AND uid1110128; bounded PID/display.
+# unknown-extra fallback. Exact owner user AND UID; bounded PID/display.
 # This verifies only text-format/scope, never process identity or foreground.
 # Append GB_PHONE_LINK_ACTIVITY_END_V2 <32hex nonce> <producer exit> after query.
 function integer(s,hi) { return s ~ /^(0|[1-9][0-9]*)$/ && length(s)<=10 && s+0<=hi }
@@ -11,11 +11,24 @@ function display(token, s,n,a) {
     n=split(s,a,"\\(type=")
     return n==2 && integer(a[1],2147483647) && a[2] ~ /^(INTERNAL|EXTERNAL|VIRTUAL|OVERLAY|WIFI|UNKNOWN)\)$/
 }
+# owner_user/owner_uid: THIS device's main user and target UID (resolve them with
+# "phone_link_scalar_capture.sh owner"). Android assigns both per installation.
+# Both omitted selects the original development unit, 11/1110128. A failed lookup
+# passed as "" is refused, not replaced by that pin: only a never-assigned AWK
+# variable equals both "" and 0. Test the globals themselves: busybox awk loses
+# that state through a function parameter. User 0 is never an owner under HSUM.
+function bind_owner() {
+    if(owner_user=="" && owner_user==0 && owner_uid=="" && owner_uid==0) { owner_user="11";owner_uid="1110128" }
+    return owner_user ~ /^[1-9][0-9]+$/ && length(owner_user)<=3 && owner_user+0<=214 &&
+        owner_uid ~ /^[1-9][0-9]+$/ && length(owner_uid)<=8 &&
+        int(owner_uid/100000)==owner_user+0 && owner_uid%100000>=10000 && owner_uid%100000<=19999
+}
 BEGIN {
     short="com.google.ambient.streaming/.multidevicesync.appcast.receiver.launcher.RemoteAppsLauncherActivity"
     full="com.google.ambient.streaming/com.google.ambient.streaming.multidevicesync.appcast.receiver.launcher.RemoteAppsLauncherActivity"
     trailer="GB_PHONE_LINK_ACTIVITY_END_V2 "frame_nonce" ";producer=-1
-    if(length(frame_nonce)!=32 || frame_nonce !~ /^[0-9a-f]+$/) { bad=1;exit 2 }
+    if(!bind_owner() || length(frame_nonce)!=32 || frame_nonce !~ /^[0-9a-f]+$/) { bad=1;exit 2 }
+    owner_token="userId="owner_user
 }
 {
     lines++;bytes+=length($0)+1
@@ -41,7 +54,7 @@ BEGIN {
     if(index(user,"userId=")!=1 || !integer(substr(user,8),214) ||
              index(uid,"uid=")!=1 || !integer(substr(uid,5),2147483647) ||
              !display(shown)) { malformed++;next }
-    if(user!="userId=11" || uid!="uid=1110128") { scope_refused++;next }
+    if(user!=owner_token || uid!="uid="owner_uid) { scope_refused++;next }
     if(is_running)running++;else not_running++
 }
 END {

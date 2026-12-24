@@ -5,8 +5,8 @@ use gb_tools::{Inputs, ReadOnlyInput};
 use std::{fs, path::Path, time::Duration};
 mod record;
 pub use record::{
-    PhoneLinkUiCounts, PhoneLinkUiQueryStatus, PhoneLinkUiReport, PhoneLinkUiSample,
-    PhoneLinkUiStatus, inspect_phone_link_ui,
+    PhoneLinkOwner, PhoneLinkUiCounts, PhoneLinkUiQueryStatus, PhoneLinkUiReport,
+    PhoneLinkUiSample, PhoneLinkUiStatus, inspect_phone_link_ui, inspect_phone_link_ui_for,
 };
 pub const TARGET_APK_SHA256: &str =
     "518884a1bf141dd2f83308b5833a729c36f4db59456d19554e9f0ab43008e82f";

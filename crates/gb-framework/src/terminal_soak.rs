@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use std::{
     collections::BTreeSet,
     fs,
-    io::{Read, Write},
+    io::Write,
     path::{Component, Path, PathBuf},
 };
 
@@ -123,7 +123,7 @@ fn regular_bytes(path: &Path, limit: u64) -> Result<Vec<u8>> {
     anyhow::bail!("no-follow bounded observation reader currently requires Linux");
     #[cfg(target_os = "linux")]
     {
-        use std::os::unix::fs::MetadataExt;
+        use std::{io::Read, os::unix::fs::MetadataExt};
         let opened = file.metadata()?;
         ensure!(
             opened.is_file()

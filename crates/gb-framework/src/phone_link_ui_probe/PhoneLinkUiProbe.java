@@ -27,6 +27,9 @@ public final class PhoneLinkUiProbe extends Instrumentation {
     static final String RESULT="gb_phone_link_ui_probe";
     static final String APK="518884a1bf141dd2f83308b5833a729c36f4db59456d19554e9f0ab43008e82f";
     static final String WHITELIST="49a64b6d977e51e64c97c7b1232fbc9be80c8ef9ac6750e15f18b8a9a8ef4061";
+    // Android assigns users and app UIDs per installation. These describe only the
+    // original development tablet; every other owner must supply both arguments.
+    static final int DEVELOPMENT_USER=11,DEVELOPMENT_TARGET_UID=1110128;
     static final int MAX_NODES=512,MAX_DEPTH=32,MAX_TEXT=2048,MAX_CHARS=65536,POLL_MS=250;
     static final String[] KEYS={"searching_label","setup_intro_title","setup_intro_body",
         "setup_required_title","setup_required_body","setup_new_phone_option",
@@ -69,10 +72,22 @@ public final class PhoneLinkUiProbe extends Instrumentation {
         Frame(AccessibilityNodeInfo n,int d){node=n;depth=d;}
     }
     private boolean valid;
+    private int user,targetUid;
+    static int number(String s){return s!=null && s.matches("[1-9][0-9]{1,7}")?Integer.parseInt(s):0;}
+    static boolean appUid(int uid,int owner){return uid/100000==owner && uid%100000>=10000 && uid%100000<20000;}
+    /** Binds only a full user (never HSUM user 0) that really runs this process. */
+    private boolean bindOwner(Bundle args){
+        if(args==null)return false;
+        int expected=number(args.getString("expected_user"));String target=args.getString("expected_target_uid");
+        int uid=target==null && expected==DEVELOPMENT_USER?DEVELOPMENT_TARGET_UID:number(target);
+        if(expected<10 || expected>214 || expected!=user || !appUid(uid,expected))return false;
+        targetUid=uid;return true;
+    }
     private int cacheAttempts,cacheSuccesses,rootQueries;
     @Override public void onCreate(Bundle args){
         super.onCreate(args);
-        if(args==null || !"11".equals(args.getString("expected_user"))){finishReport(Status.ARGUMENTS_REFUSED,new ArrayList<Sample>(),0,false);return;}
+        user=Process.myUid()/100000;
+        if(!bindOwner(args)){finishReport(Status.ARGUMENTS_REFUSED,new ArrayList<Sample>(),0,false);return;}
         valid=true;start();
     }
     static void count(Sample s,CharSequence value,int[] counts){
@@ -132,8 +147,8 @@ public final class PhoneLinkUiProbe extends Instrumentation {
         try{
             JSONArray rows=new JSONArray();for(Sample s:samples)rows.put(s.json());
             JSONObject r=new JSONObject().put("schema_version",1).put("probe","owned_phone_link_ui_v1")
-                .put("status",status.value()).put("android_user",11).put("uid",Process.myUid())
-                .put("expected_target_uid",1110128).put("target_package",TARGET)
+                .put("status",status.value()).put("android_user",user).put("uid",Process.myUid())
+                .put("expected_target_uid",targetUid).put("target_package",TARGET)
                 .put("expected_target_apk_sha256",APK).put("whitelist_sha256",WHITELIST)
                 .put("observation_only",true).put("input_performed",false).put("raw_content_exported",false)
                 .put("settings_or_permissions_changed",false).put("framework_cleanup_verified",false)
@@ -158,7 +173,7 @@ public final class PhoneLinkUiProbe extends Instrumentation {
             if(!valid){status=Status.ARGUMENTS_REFUSED;return;}
             Context c=getTargetContext();int uid=Process.myUid();
             if(c==null||getContext()==null||!OWN.equals(c.getPackageName())||!OWN.equals(getContext().getPackageName())
-                    ||uid/100000!=11||uid%100000<10000||uid%100000>=20000){status=Status.OWNER_REFUSED;return;}
+                    ||!appUid(uid,user)){status=Status.OWNER_REFUSED;return;}
             UserManager u=c.getSystemService(UserManager.class);
             if(u==null||!u.isUserUnlocked()){status=Status.USER_LOCKED;return;}
             UiAutomation a=getUiAutomation(UiAutomation.FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES);

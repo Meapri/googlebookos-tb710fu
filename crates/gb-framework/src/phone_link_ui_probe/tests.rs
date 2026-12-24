@@ -43,6 +43,68 @@ fn valid_fixed_counts_and_incomplete_observations_keep_scope_unknown() {
     assert!(ok(&r)); // Counts on incomplete polls are observations, not proof.
 }
 #[test]
+fn report_is_bound_to_the_caller_resolved_owner() {
+    let owner = PhoneLinkOwner::new(10, 1010131).unwrap();
+    let mut r = report();
+    r["android_user"] = 10.into();
+    r["uid"] = 1010245.into();
+    r["expected_target_uid"] = 1010131.into();
+    let parsed = inspect_phone_link_ui_for(&r.to_string(), owner).unwrap();
+    assert_eq!(
+        (parsed.android_user, parsed.expected_target_uid),
+        (10, 1010131)
+    );
+    // Neither side may stand in for the other's installation.
+    assert!(!ok(&r));
+    assert!(inspect_phone_link_ui_for(&report().to_string(), owner).is_err());
+    for (field, value) in [
+        ("uid", 1110245),
+        ("expected_target_uid", 1010132),
+        ("expected_target_uid", 0),
+    ] {
+        let mut r = r.clone();
+        r[field] = value.into();
+        assert!(
+            inspect_phone_link_ui_for(&r.to_string(), owner).is_err(),
+            "{field}"
+        );
+    }
+}
+#[test]
+fn owner_requires_a_full_user_and_its_own_app_uid() {
+    for (user, uid) in [
+        (0, 10128),    // HSUM system user
+        (0, 1110128),  // user/UID mismatch
+        (10, 1110128), // another user's instance
+        (10, 1001000), // system UID, not an app
+        (10, 1020000), // isolated/SDK range
+        (215, 21510128),
+    ] {
+        assert!(PhoneLinkOwner::new(user, uid).is_err(), "{user}/{uid}");
+    }
+    assert_eq!(
+        PhoneLinkOwner::new(11, 1110128).unwrap(),
+        PhoneLinkOwner::DEVELOPMENT_UNIT
+    );
+}
+#[test]
+fn unbound_target_is_accepted_only_for_refused_arguments() {
+    let mut r = report();
+    r["expected_target_uid"] = 0.into();
+    assert!(!ok(&r));
+    r["status"] = "arguments_refused".into();
+    r["ui_automation_acquired"] = false.into();
+    r["samples"] = json!([]);
+    for field in [
+        "cache_clear_attempts",
+        "cache_clear_successes",
+        "root_queries",
+    ] {
+        r[field] = 0.into();
+    }
+    assert!(ok(&r));
+}
+#[test]
 fn refuses_private_fields_duplicates_and_claims() {
     for field in ["raw_text", "peer_name", "account", "url", "extra"] {
         let mut r = report();

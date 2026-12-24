@@ -1,11 +1,26 @@
 # Bounded on-device header counts only. Do not save/forward dumpsys input.
 # Exact short/full framework component spellings; never activity/private UI text.
+# Legacy 5/6-token shape. Android 16 QPR2 also prints uid/displayId, so its rows
+# are header_format_unknown here: use phone_link_activity_headers_v2.awk.
 # Append GB_PHONE_LINK_ACTIVITY_END_V1 <nonce> <producer-exit> unconditionally.
+# owner_user/owner_uid: THIS device's main user and target UID (resolve them with
+# "phone_link_scalar_capture.sh owner"). Android assigns both per installation.
+# Both omitted selects the original development unit, 11/1110128. A failed lookup
+# passed as "" is refused, not replaced by that pin: only a never-assigned AWK
+# variable equals both "" and 0. Test the globals themselves: busybox awk loses
+# that state through a function parameter. User 0 is never an owner under HSUM.
+function bind_owner() {
+    if(owner_user=="" && owner_user==0 && owner_uid=="" && owner_uid==0) { owner_user="11";owner_uid="1110128" }
+    return owner_user ~ /^[1-9][0-9]+$/ && length(owner_user)<=3 && owner_user+0<=214 &&
+        owner_uid ~ /^[1-9][0-9]+$/ && length(owner_uid)<=8 &&
+        int(owner_uid/100000)==owner_user+0 && owner_uid%100000>=10000 && owner_uid%100000<=19999
+}
 BEGIN {
     short="com.google.ambient.streaming/.multidevicesync.appcast.receiver.launcher.RemoteAppsLauncherActivity"
     full="com.google.ambient.streaming/com.google.ambient.streaming.multidevicesync.appcast.receiver.launcher.RemoteAppsLauncherActivity"
     trailer="GB_PHONE_LINK_ACTIVITY_END_V1 "frame_nonce" ";producer=-1
-    if(length(frame_nonce)!=32 || frame_nonce !~ /^[0-9a-f]+$/) { bad=1;exit 2 }
+    if(!bind_owner() || length(frame_nonce)!=32 || frame_nonce !~ /^[0-9a-f]+$/) { bad=1;exit 2 }
+    owner_token="userId="owner_user
 }
 {
     lines++;bytes+=length($0)+1
@@ -21,9 +36,9 @@ BEGIN {
     if($1!="ACTIVITY" || ($2!=short && $2!=full))next
     headers++
     if($3 !~ /^[0-9a-fA-F]+$/) { malformed++;next }
-    if(NF==5 && $4 ~ /^pid=[1-9][0-9]*$/ && substr($4,5)+0<=4194304 && $5=="userId=11") { running++;next }
-    if(NF==6 && $4=="pid=(not" && $5=="running)" && $6=="userId=11") { not_running++;next }
-    if(($5 ~ /^userId=[0-9]+$/ && $5!="userId=11") || ($6 ~ /^userId=[0-9]+$/ && $6!="userId=11")) { other_user++;next }
+    if(NF==5 && $4 ~ /^pid=[1-9][0-9]*$/ && substr($4,5)+0<=4194304 && $5==owner_token) { running++;next }
+    if(NF==6 && $4=="pid=(not" && $5=="running)" && $6==owner_token) { not_running++;next }
+    if(($5 ~ /^userId=[0-9]+$/ && $5!=owner_token) || ($6 ~ /^userId=[0-9]+$/ && $6!=owner_token)) { other_user++;next }
     malformed++
 }
 END {

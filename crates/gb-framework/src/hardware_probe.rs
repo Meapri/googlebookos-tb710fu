@@ -1299,6 +1299,18 @@ fn apk_path(text: &str) -> Result<&str> {
     );
     Ok(path)
 }
+/// Under headless system user mode a reset can leave user 0 foreground and
+/// unlocked. An app installed there says nothing about the human owner's profile.
+fn refuse_headless_system_user(
+    android_user: u32,
+    shell: impl FnOnce(String) -> Result<String>,
+) -> Result<()> {
+    ensure!(
+        android_user != 0 || shell("getprop ro.fw.mu.headless_system_user".into())? != "true",
+        "user 0 is the headless system user; select the main user (cmd user get-main-user)"
+    );
+    Ok(())
+}
 pub fn run(r: &RunRequest, destination: &Path) -> Result<serde_json::Value> {
     ensure!(!destination.exists(), "report exists");
     for p in [&r.adb, &r.apk, &r.build_report] {
@@ -1357,6 +1369,7 @@ pub fn run(r: &RunRequest, destination: &Path) -> Result<serde_json::Value> {
         Ok(boot)
     };
     let boot = identity()?;
+    refuse_headless_system_user(r.android_user, sh)?;
     ensure!(
         sh(format!(
             "pm list packages -u --user {} {PACKAGE}",
@@ -1526,6 +1539,18 @@ pub fn run(r: &RunRequest, destination: &Path) -> Result<serde_json::Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn headless_system_user_is_refused_without_querying_full_users() {
+        let headless = |value: &'static str| move |_: String| Ok(value.to_string());
+        assert!(refuse_headless_system_user(0, headless("true")).is_err());
+        // Phones and tablets without HSUM still have a human user 0.
+        assert!(refuse_headless_system_user(0, headless("false")).is_ok());
+        assert!(refuse_headless_system_user(0, headless("")).is_ok());
+        assert!(refuse_headless_system_user(0, |_| anyhow::bail!("adb lost")).is_err());
+        for user in [10, 11] {
+            assert!(refuse_headless_system_user(user, |_| unreachable!()).is_ok());
+        }
+    }
     fn network_fixture() -> serde_json::Value {
         let https = serde_json::json!({"operation":"fixed_https_204","state":"compatible","endpoint":"https://www.google.com/generate_204","request_count_limit":1,"attempted":true,"outcome":"https_204_empty_body","response_code":204,"body_bytes_read":0,"empty_body":true,"response_stream_closed":true,"disconnect_called":true,"worker_stopped":true,"observer_timed_out":false,"default_tls_verification_used":true,"redirects_enabled":false,"credentials_or_cookies_sent":false,"body_content_exported":false,"captured_network_used":true,"default_network_matches_at_checks":true,"connect_timeout_ms":4000,"read_timeout_ms":4000,"observer_timeout_ms":12000});
         serde_json::json!({"schema_version":1,"probe":"owned_android_hardware_v1","suite":"network","package":PACKAGE,

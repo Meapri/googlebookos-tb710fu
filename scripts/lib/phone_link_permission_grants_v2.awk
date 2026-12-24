@@ -3,7 +3,10 @@
 # -v input_nul_guarded=1 is a caller contract, not parser proof of the pipeline.
 # CR (including every translated NUL) is refused. Native NUL is additionally
 # refused only when sprintf can represent it; Android awk may return empty.
-# Invocation: awk -v expected_package=<one fixed package> -v owner_user=11 \
+# owner_user is REQUIRED and is this device's main user (10..214), never user 0:
+# under HSUM the human owner is not the system user. The two owner-scoped key
+# names embed it (runtime_owner10_granted); a refused owner is not echoed.
+# Invocation: awk -v expected_package=<one fixed package> -v owner_user=<main user> \
 #   -v frame_nonce=<32 lowerhex> -v input_nul_guarded=1 -f this.awk
 # Producer appends: GB_PHONE_LINK_PERMISSION_END_V2 <nonce> <exit code>
 # Requires a natural top-level boundary after Packages, before that trailer.
@@ -14,7 +17,7 @@ function uint(s,hi) { return s ~ /^(0|[1-9][0-9]*)$/ && length(s)<=10 && s+0<=hi
 function close_mode() {
     if(mode=="requested")requested_closed=1
     if(mode=="install")install_closed=1
-    if(mode=="runtime" && current_user==11)runtime_closed=1
+    if(mode=="runtime" && current_user==owner)runtime_closed=1
     mode=""
 }
 function owner_header(s, a,n,j,count) {
@@ -22,7 +25,7 @@ function owner_header(s, a,n,j,count) {
     for(j=1;j<=n;j++)if(a[j]~/^installed=/){if(a[j]!~/^installed=(true|false)$/)return 0;count++}
     return count==1
 }
-function close_owner() { if(current_user==11)owner_closed=1;current_user=-1 }
+function close_owner() { if(current_user==owner)owner_closed=1;current_user=-1 }
 function close_package() { close_mode();close_owner();if(target)package_closed=1;target=0 }
 function flag(v) { return v?"true":"false" }
 function nullable(seen,v) { return seen?flag(v):"null" }
@@ -60,7 +63,8 @@ BEGIN {
     allowed=(expected_package=="com.google.ambient.streaming" || expected_package=="com.google.android.gms")
     trailer="GB_PHONE_LINK_PERMISSION_END_V2 "frame_nonce" ";producer=-1;current_user=-1
     native_nul=sprintf("%c",0)
-    if(input_nul_guarded!="1" || !allowed || owner_user!="11" || length(frame_nonce)!=32 || frame_nonce!~/^[0-9a-f]+$/) { bad=1;exit 2 }
+    owner_ok=(owner_user ~ /^[1-9][0-9]+$/ && uint(owner_user,214));owner=owner_ok?owner_user+0:11
+    if(input_nul_guarded!="1" || !allowed || !owner_ok || length(frame_nonce)!=32 || frame_nonce!~/^[0-9a-f]+$/) { bad=1;exit 2 }
 }
 {
     lines++;bytes+=length($0)+1
@@ -108,12 +112,12 @@ BEGIN {
         u=$2;sub(/:$/,"",u)
         if($1!="User" || $2!=u":" || !uint(u,214) || NF<3 || !owner_header(text) || (u in users)) { bad=1;next }
         users[u]=1;current_user=u+0
-        if(current_user==11)owner_seen++
+        if(current_user==owner)owner_seen++
         next
     }
     if($0=="      runtime permissions:") {
         if(current_user<0 || !requested_closed)bad=1
-        if(current_user==11 && runtime_header++)bad=1
+        if(current_user==owner && runtime_header++)bad=1
         mode="runtime";next
     }
     if(mode=="requested") {
@@ -132,12 +136,12 @@ END {
     status=bad?"format_or_scope_refused":!framed?"framing_refused":producer!=0?"producer_failed":!scope_complete?"incomplete_scopes":"permission_scopes_observed"
     printf "{\"schema_version\":2,\"status\":\"%s\",\"package\":",status
     if(allowed)printf "\"%s\"",expected_package;else printf "null"
-    printf ",\"owner_user\":11,\"dump_complete\":%s,\"producer_exit_code\":",flag(dump_complete)
+    printf ",\"owner_user\":%d,\"dump_complete\":%s,\"producer_exit_code\":",owner,flag(dump_complete)
     if(framed)printf "%d",producer;else printf "null"
     printf ",\"active_package_scope_complete\":%s,\"requested_section_complete\":%s,\"owner_runtime_section_complete\":%s,\"install_scope\":\"system_user_entry\",\"permissions\":[",flag(valid),flag(valid&&requested_closed),flag(valid&&runtime_closed)
     for(i=1;i<=9;i++) {
-        name=names[i];system_key=name SUBSEP 0;owner_key=name SUBSEP 11
-        printf "%s{\"name\":\"%s\",\"requested\":%s,\"install_scope_granted\":%s,\"install_owner11_override_granted\":%s,\"runtime_owner11_granted\":%s}",(i>1?",":""),name,nullable(valid,requested[name]),nullable(valid&&(system_key in install_seen),install_value[system_key]),nullable(valid&&(owner_key in install_seen),install_value[owner_key]),nullable(valid&&(owner_key in runtime_seen),runtime_value[owner_key])
+        name=names[i];system_key=name SUBSEP 0;owner_key=name SUBSEP owner
+        printf "%s{\"name\":\"%s\",\"requested\":%s,\"install_scope_granted\":%s,\"install_owner%d_override_granted\":%s,\"runtime_owner%d_granted\":%s}",(i>1?",":""),name,nullable(valid,requested[name]),nullable(valid&&(system_key in install_seen),install_value[system_key]),owner,nullable(valid&&(owner_key in install_seen),install_value[owner_key]),owner,nullable(valid&&(owner_key in runtime_seen),runtime_value[owner_key])
     }
     printf "],\"input_nul_guard_required\":true,\"input_nul_guard_attested_by_caller\":%s,\"effective_grants_inferred\":false,\"appops_checked\":false,\"discovery_verified\":false,\"raw_fields_exported\":false}\n",flag(input_nul_guarded=="1")
     if(!valid)exit 2

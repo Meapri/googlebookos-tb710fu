@@ -3,6 +3,34 @@
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
+/// Main user and target-app UID of one installation, resolved by the caller.
+/// Android assigns both per device, so neither can be a build-time constant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PhoneLinkOwner {
+    android_user: u16,
+    target_uid: u32,
+}
+impl PhoneLinkOwner {
+    /// The original development tablet only; other tablets need [`Self::new`].
+    pub const DEVELOPMENT_UNIT: Self = Self {
+        android_user: 11,
+        target_uid: 1110128,
+    };
+    /// Under headless system user mode the owner is a full user (10 or above),
+    /// never user 0.
+    pub fn new(android_user: u16, target_uid: u32) -> Result<Self> {
+        ensure!(
+            (10..=214).contains(&android_user)
+                && target_uid / 100000 == u32::from(android_user)
+                && (10000..20000).contains(&(target_uid % 100000)),
+            "Phone Link owner requires a full user and that user's target app UID"
+        );
+        Ok(Self {
+            android_user,
+            target_uid,
+        })
+    }
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PhoneLinkUiStatus {
@@ -248,18 +276,25 @@ impl PhoneLinkUiSample {
         Ok(())
     }
 }
-/// Inspect one bounded raw JSON report. Deserialize directly so duplicates and
-/// private/unknown fields cannot be discarded by an intermediate Value parser.
+/// Inspect a report from the original development tablet.
 pub fn inspect_phone_link_ui(text: &str) -> Result<PhoneLinkUiReport> {
+    inspect_phone_link_ui_for(text, PhoneLinkOwner::DEVELOPMENT_UNIT)
+}
+/// Inspect one bounded raw JSON report against a caller-resolved owner; the
+/// report cannot choose its own identity. Deserialize directly so duplicates and
+/// private/unknown fields cannot be discarded by an intermediate Value parser.
+pub fn inspect_phone_link_ui_for(text: &str, owner: PhoneLinkOwner) -> Result<PhoneLinkUiReport> {
     ensure!(text.len() <= 65536, "Phone Link UI input budget");
     let r: PhoneLinkUiReport =
         serde_json::from_str(text).context("Phone Link UI protocol refused")?;
     ensure!(
         r.schema_version == 1
-            && r.android_user == 11
-            && r.uid / 100000 == 11
+            && r.android_user == owner.android_user
+            && r.uid / 100000 == u32::from(owner.android_user)
             && (10000..20000).contains(&(r.uid % 100000))
-            && r.expected_target_uid == 1110128
+            // Refused arguments leave the collector without a target to bind.
+            && (r.expected_target_uid == owner.target_uid
+                || (r.status == PhoneLinkUiStatus::ArgumentsRefused && r.expected_target_uid == 0))
             && r.target_package == "com.google.ambient.streaming"
             && r.expected_target_apk_sha256 == super::TARGET_APK_SHA256
             && r.whitelist_sha256 == super::WHITELIST_SHA256,
