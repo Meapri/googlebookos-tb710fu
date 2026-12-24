@@ -1,0 +1,396 @@
+--- a/src/gb_android_image_bridge.h
++++ b/src/gb_android_image_bridge.h
+@@ -32,6 +32,8 @@
+ #define GB_IMAGE_BACKING_LIMIT (512ull * 1024ull * 1024ull)
+ static atomic_uint gb_image_slots;
+ static atomic_uint gb_image_logs;
++/* Advances when a complete image is freed, i.e. when a refused one may fit. */
++static atomic_uint gb_image_epoch;
+ 
+ /* Pair slot and backing admission. No driver, FD, logging or destructor call
+  * is made while this short accounting lock is held. Unknown AHB storage is
+@@ -246,7 +248,7 @@
+ };
+ #define GB_I(name) do { g->name = (PFN_vk##name)g->library.GetInstanceProcAddr(g->instance, "vk" #name); if (!g->name) goto fail; } while (0)
+ #define GB_D(name) do { g->name = (PFN_vk##name)g->GetDeviceProcAddr(g->device, "vk" #name); if (!g->name) goto fail; } while (0)
+-#define GB_VK(stage, expression) do { VkResult r = (expression); if (r != VK_SUCCESS) { gb_image_diag_failure("vulkan_failure",stage,r,true,g->width,g->height); gb_image_log(stage, r, g->width, g->height); goto fail; } } while (0)
++#define GB_VK(stage, expression) do { VkResult r = (expression); if (r != VK_SUCCESS) { exhausted = r==VK_ERROR_OUT_OF_HOST_MEMORY || r==VK_ERROR_OUT_OF_DEVICE_MEMORY || r==VK_ERROR_TOO_MANY_OBJECTS; gb_image_diag_failure("vulkan_failure",stage,r,true,g->width,g->height); gb_image_log(stage, r, g->width, g->height); goto fail; } } while (0)
+ 
+ /* Nothing on the GPU uses this image any more. For this purpose the Vulkan
+  * specification ("Lost Device") makes VK_ERROR_DEVICE_LOST equal to VK_SUCCESS.
+@@ -295,9 +297,11 @@
+       gb_image_diag_increment(&gb_image_diag.freed);
+    }
+    uint64_t backing_charge=g->backing_charge;
++   bool complete=g->fence!=VK_NULL_HANDLE;
+    free(g);
+    if (!gb_image_budget_release(backing_charge))
+       gb_image_diag_failure_budget("accounting_failure","release",EIO,false,0,0,backing_charge);
++   if (complete) atomic_fetch_add(&gb_image_epoch,1);
+ }
+ 
+ /* Images whose owner is gone but whose last copy is not proven complete. Each
+@@ -359,16 +363,19 @@
+    return 32;
+ }
+ 
++/* NULL with errno EAGAIN: no room now, the same call may succeed later. Any
++ * other errno: this buffer can never be imported. */
+ static struct gb_android_image *gb_android_image_create(uint32_t w, uint32_t h,
+    uint32_t fourcc, uint64_t modifier, uint32_t planes, int fd,
+    uint32_t pitch, uint32_t offset)
+ {
+    const char *selection=getenv("GB_ANDROID_IMAGE_BRIDGE_V1");
+-   if (!selection || strcmp(selection,"diagnostic-linear-v1") || fd < 0) return NULL;
++   if (!selection || strcmp(selection,"diagnostic-linear-v1") || fd < 0) {errno=EINVAL;return NULL;}
++   bool exhausted=false;
+    /* Reject an ordinary file masquerading as a DMA-BUF before driver work. */
+    struct dma_buf_export_sync_file classified={.flags=DMA_BUF_SYNC_READ,.fd=-1};
+    if (ioctl(fd,DMA_BUF_IOCTL_EXPORT_SYNC_FILE,&classified) || classified.fd<0) {
+-      gb_image_diag_failure("import_refused","sync_export",EINVAL,false,w,h);gb_image_log("not_sync_exportable_dma_buf",EINVAL,w,h); return NULL;
++      gb_image_diag_failure("import_refused","sync_export",EINVAL,false,w,h);gb_image_log("not_sync_exportable_dma_buf",EINVAL,w,h);errno=EINVAL;return NULL;
+    }
+    close(classified.fd);
+    off_t bytes=lseek(fd,0,SEEK_END);
+@@ -380,7 +387,7 @@
+    if (bytes<=0 || reset!=0) refused|=GB_LAYOUT_SEEK;
+    gb_image_layout_log(w,h,fourcc,modifier,planes,pitch,offset,bytes,seek_errno,reset,reset_errno,refused);
+    if (refused || !gb_image_layout(w,h,fourcc,modifier,planes,pitch,offset,(uint64_t)bytes)) {
+-      gb_image_diag_failure("import_refused","layout",EINVAL,false,w,h);gb_image_log("layout_refused",EINVAL,w,h); return NULL;
++      gb_image_diag_failure("import_refused","layout",EINVAL,false,w,h);gb_image_log("layout_refused",EINVAL,w,h);errno=EINVAL;return NULL;
+    }
+    /* Charge the complete imported FD, not the potentially smaller source
+     * image requirements. AHB allocation size is unknown until after allocate. */
+@@ -392,13 +399,13 @@
+       bool slots=admitted==GB_IMAGE_BUDGET_SLOTS;
+       gb_image_diag_increment(slots?&gb_image_diag.slot_refused:&gb_image_diag.backing_refused);
+       gb_image_diag_failure_budget(slots?"slot_refused":"backing_refused",slots?"slot_budget":"backing_budget",ENOMEM,false,w,h,reservation);
+-      gb_image_log(slots?"slot_budget":"backing_budget",ENOMEM,w,h);return NULL;
++      gb_image_log(slots?"slot_budget":"backing_budget",ENOMEM,w,h);errno=EAGAIN;return NULL;
+    }
+    struct gb_android_image *g=calloc(1,sizeof(*g));
+    if (!g) {
+       gb_image_budget_release(reservation);
+       gb_image_diag_increment(&gb_image_diag.create_failed);
+-      gb_image_diag_failure_budget("create_failed","calloc",ENOMEM,false,w,h,reservation);return NULL;
++      gb_image_diag_failure_budget("create_failed","calloc",ENOMEM,false,w,h,reservation);errno=EAGAIN;return NULL;
+    }
+    g->width=w;g->height=h;g->import_fd=-1;g->sync_fd=-1;g->backing_charge=reservation;
+    g->diagnostic_counted=true;atomic_fetch_add(&gb_image_diag.active,1);gb_image_diag_increment(&gb_image_diag.allocated);
+@@ -406,7 +413,7 @@
+    if (!gb_image_format(fourcc,&g->blit,&ahb_format)) goto fail;
+    g->sync_fd=fcntl(fd,F_DUPFD_CLOEXEC,3);
+    g->import_fd=fcntl(fd,F_DUPFD_CLOEXEC,3);
+-   if (g->sync_fd<0 || g->import_fd<0) goto fail;
++   if (g->sync_fd<0 || g->import_fd<0) {exhausted=true;goto fail;}
+    g->native_library=dlopen("libnativewindow.so",RTLD_NOW|RTLD_LOCAL);
+    if (!g->native_library) goto fail;
+    g->allocate=(int (*)(const struct gb_ahb_desc *,struct AHardwareBuffer **))dlsym(g->native_library,"AHardwareBuffer_allocate");
+@@ -480,7 +487,8 @@
+    GB_VK("ahb_format",g->GetPhysicalDeviceImageFormatProperties2(g->physical,&query,&result));
+    if (!(ahb_external.externalMemoryProperties.externalMemoryFeatures&VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT) || result.imageFormatProperties.maxExtent.width<w || result.imageFormatProperties.maxExtent.height<h) goto fail;
+    struct gb_ahb_desc desc={.width=w,.height=h,.layers=1,.format=ahb_format,.usage=ahb_usage.androidHardwareBufferUsage|768u};
+-   if ((desc.usage&(1u<<14)) || g->allocate(&desc,&g->ahb) || !g->ahb) goto fail;
++   if (desc.usage&(1u<<14)) goto fail;
++   if (g->allocate(&desc,&g->ahb) || !g->ahb) {exhausted=true;goto fail;}
+    struct gb_ahb_desc described={0};g->describe(g->ahb,&described);
+    if (described.width!=w || described.height!=h || described.layers!=1 || described.format!=ahb_format || (described.usage&768u)!=768u || (described.usage&(1u<<14)) || described.stride<w) goto fail;
+    VkAndroidHardwareBufferFormatPropertiesANDROID af={.sType=VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_FORMAT_PROPERTIES_ANDROID};
+@@ -508,7 +516,7 @@
+    gb_image_log(ahb_format==2u?(g->blit?"created_xrgb":"created_xbgr"):(g->blit?"created_bgra":"created_rgba"),0,w,h);return g;
+ fail:
+    gb_image_diag_increment(&gb_image_diag.create_failed);gb_image_diag_failure("create_failed","validation_or_driver",EINVAL,false,w,h);
+-   gb_image_log("create_failed",EINVAL,w,h);gb_android_image_destroy(g);return NULL;
++   gb_image_log("create_failed",EINVAL,w,h);gb_android_image_destroy(g);errno=exhausted?EAGAIN:EINVAL;return NULL;
+ }
+ 
+ /* Wait for the producer's last write. The GL owner blocks for at most two
+@@ -606,6 +614,59 @@
+    return !g->failed && g->copied;
+ }
+ #undef GB_REFRESH_VK
++
++/* What one vrend resource owns. The resource exists from the moment the
++ * compositor types it; the image behind it may arrive later or never. */
++struct gb_android_bridge {
++   struct gb_android_image *image;
++   int fd; /* kept only while a later import can still succeed, else -1 */
++   bool tried;
++   unsigned epoch; /* gb_image_epoch at the last refused attempt */
++   uint32_t width,height,fourcc,planes,stride,offset;
++   uint64_t modifier;
++};
++
++/* This buffer will never be readable. Drop everything that costs budget. */
++static void gb_android_bridge_refuse(struct gb_android_bridge *b)
++{
++   if (b->fd>=0) close(b->fd);
++   b->fd=-1;
++   gb_android_image_destroy(b->image);b->image=NULL;
++}
++
++/* Import on first use. After a refusal for lack of room, try again only when
++ * some other image was freed, so a full budget costs no driver work per draw. */
++static bool gb_android_bridge_admit(struct gb_android_bridge *b)
++{
++   if (b->image) return true;
++   if (b->fd<0) return false;
++   gb_android_image_reap();
++   if (b->tried && b->epoch==atomic_load(&gb_image_epoch)) return false;
++   b->image=gb_android_image_create(b->width,b->height,b->fourcc,b->modifier,b->planes,b->fd,b->stride,b->offset);
++   bool retry=!b->image && errno==EAGAIN;
++   b->tried=true;b->epoch=atomic_load(&gb_image_epoch);
++   if (!retry) {close(b->fd);b->fd=-1;}
++   return b->image!=NULL;
++}
++
++static struct gb_android_bridge *gb_android_bridge_open(uint32_t w, uint32_t h,
++   uint32_t fourcc, uint64_t modifier, uint32_t planes, int fd,
++   uint32_t stride, uint32_t offset)
++{
++   struct gb_android_bridge *b=calloc(1,sizeof(*b));
++   if (!b) return NULL;
++   *b=(struct gb_android_bridge){.fd=fcntl(fd,F_DUPFD_CLOEXEC,3),.width=w,.height=h,
++      .fourcc=fourcc,.planes=planes,.stride=stride,.offset=offset,.modifier=modifier};
++   if (b->fd<0) gb_image_log("bridge_dup",errno,w,h);
++   return b;
++}
++
++static void gb_android_bridge_close(struct gb_android_bridge *b)
++{
++   if (!b) return;
++   gb_android_bridge_refuse(b);
++   free(b);
++}
+ #undef GB_I
+ #undef GB_D
+ #undef GB_VK
+--- a/src/vrend_renderer.c
++++ b/src/vrend_renderer.c
+@@ -834,6 +834,32 @@
+       event,resource_id,result,has_sub?"true":"false",switched?"true":"false");
+ }
+ 
++#ifdef HAVE_EPOXY_EGL_H
++/* Give the texture its storage once the first complete frame exists. The name
++ * must not change: sampler views have already copied it. */
++static bool gb_android_attach_image(struct vrend_resource *res, void *image)
++{
++   if (res->egl_image) return true;
++   GLint bound=0;
++   glGetIntegerv(GL_TEXTURE_BINDING_2D,&bound);
++   glBindTexture(GL_TEXTURE_2D,res->id);
++   /* Errors left over from earlier commands do not concern this import. */
++   for (unsigned i=0;i<16 && glGetError()!=GL_NO_ERROR;i++) {}
++   glEGLImageTargetTexture2DOES(GL_TEXTURE_2D,(GLeglImageOES)image);
++   GLenum error=glGetError();
++   glBindTexture(GL_TEXTURE_2D,bound);
++   if (error!=GL_NO_ERROR) {
++      gb_android_renderer_failure("texture_import_failed",res->id,(int)error,true,true);
++      virgl_egl_image_destroy(egl,image);
++      virgl_egl_android_bridge_refuse(res->gb_android_image);
++      return false;
++   }
++   res->egl_image=image;
++   glFinish();
++   return true;
++}
++#endif
++
+ /* EAGAIN means "nothing safe to read right now". One client's late, lost or
+  * broken buffer is not a compositor error: only the operation that needs it is
+  * skipped. Never set ctx->in_error here, vrend has no way to clear it again. */
+@@ -843,7 +869,9 @@
+    bool switched=false;
+ #ifdef HAVE_EPOXY_EGL_H
+    switched=ctx->sub && vrend_hw_switch_context(ctx,true);
+-   if (switched && virgl_egl_android_bridge_refresh(res->gb_android_image)) return 0;
++   void *image=res->egl_image;
++   if (switched && virgl_egl_android_bridge_refresh(egl,res->gb_android_image,&image) &&
++       gb_android_attach_image(res,image)) return 0;
+ #endif
+    gb_android_renderer_failure("resource_read_skipped",res->id,EAGAIN,ctx->sub!=NULL,switched);
+    return EAGAIN;
+@@ -8005,7 +8033,7 @@
+    if (format_can_texture_storage)
+       gr->storage_bits |= VREND_STORAGE_GL_IMMUTABLE;
+ 
+-   if (!image_oes) {
++   if (!image_oes && !gr->gb_android_image) {
+       vrend_resource_gbm_init(gr, format);
+       if (gr->gbm_bo && !has_bit(gr->storage_bits, VREND_STORAGE_EGL_IMAGE))
+          return 0;
+@@ -8041,8 +8069,12 @@
+ 
+    debug_texture(__func__, gr);
+ 
+-   if (image_oes) {
+-      if (!gr->gb_android_image && has_bit(gr->storage_bits, VREND_STORAGE_GL_IMMUTABLE) &&
++   if (gr->gb_android_image) {
++      /* gb_android_attach_image() adds the storage; reads are skipped until then. */
++      gr->storage_bits &= ~VREND_STORAGE_GL_IMMUTABLE;
++      gr->storage_bits |= VREND_STORAGE_EGL_IMAGE;
++   } else if (image_oes) {
++      if (has_bit(gr->storage_bits, VREND_STORAGE_GL_IMMUTABLE) &&
+           has_feature(feat_egl_image_storage)) {
+          glEGLImageTargetTexStorageEXT(gr->target, (GLeglImageOES) image_oes, NULL);
+       } else if (has_feature(feat_egl_image)) {
+@@ -8060,7 +8092,6 @@
+          glBindTexture(gr->target, 0);
+          return EINVAL;
+       }
+-      if (gr->gb_android_image && glGetError()!=GL_NO_ERROR) return EINVAL;
+       gr->storage_bits |= VREND_STORAGE_EGL_IMAGE;
+    } else {
+       internalformat = tex_conv_table[format].internalformat;
+@@ -12462,11 +12493,14 @@
+          return EINVAL;
+       }
+ 
+-      const bool android_bridge=virgl_egl_android_bridge_required(egl);
+-      if (android_bridge) {
++      if (virgl_egl_android_bridge_required(egl)) {
++         /* The guest already believes in this resource and sends commands that
++          * use it. Failing here would turn one refused buffer into an illegal
++          * resource error for the whole compositor, so the bridge refuses it. */
+          if (args->format!=VIRGL_FORMAT_R8G8B8A8_UNORM && args->format!=VIRGL_FORMAT_B8G8R8A8_UNORM &&
+-             args->format!=VIRGL_FORMAT_R8G8B8X8_UNORM && args->format!=VIRGL_FORMAT_B8G8R8X8_UNORM) {FREE(gr);return EINVAL;}
+-         gr->egl_image=virgl_egl_image_from_android_bridge(egl,args->width,args->height,drm_format,gb_android_effective_modifier(res,args),args->plane_count,res->fd,args->plane_strides[0],args->plane_offsets[0],&gr->gb_android_image);
++             args->format!=VIRGL_FORMAT_R8G8B8X8_UNORM && args->format!=VIRGL_FORMAT_B8G8R8X8_UNORM) drm_format=0;
++         gr->gb_android_image=virgl_egl_android_bridge_open(args->width,args->height,drm_format,gb_android_effective_modifier(res,args),args->plane_count,res->fd,args->plane_strides[0],args->plane_offsets[0]);
++         if (!gr->gb_android_image) {FREE(gr);return ENOMEM;}
+       } else {
+       gr->egl_image = virgl_egl_image_from_dmabuf(egl,
+                                                   args->width,
+@@ -12478,8 +12512,7 @@
+                                                   args->plane_strides,
+                                                   args->plane_offsets);
+       }
+-      if (!gr->egl_image) {
+-         if (android_bridge) gb_android_renderer_failure("missing_egl_image",res_id,EINVAL,ctx->sub!=NULL,false);
++      if (!gr->egl_image && !gr->gb_android_image) {
+          vrend_printf("%s: failed to create egl image\n", __func__);
+          FREE(gr);
+          return EINVAL;
+@@ -12489,16 +12522,15 @@
+ 
+       ret = vrend_resource_alloc_texture(gr, virgl_format, gr->egl_image);
+       if (ret) {
+-         if (gr->gb_android_image) gb_android_renderer_failure("texture_import_failed",res_id,ret,ctx->sub!=NULL,false);
+          if (gr->gb_android_image && (gr->storage_bits & VREND_STORAGE_GL_TEXTURE)) glDeleteTextures(1,&gr->id);
+-         virgl_egl_image_destroy(egl, gr->egl_image);
++         if (gr->egl_image) virgl_egl_image_destroy(egl, gr->egl_image);
+          if (gr->gb_android_image) virgl_egl_android_bridge_destroy(gr->gb_android_image);
+          FREE(gr);
+          return ret;
+       }
+ 
+-      /* Complete native-image import bookkeeping in the creator context. */
+-      if (gr->gb_android_image) glFinish();
++      /* Import now if there is room; otherwise the first read tries again. */
++      if (gr->gb_android_image) gb_android_resource_read(ctx,gr);
+ 
+       /* "promote" the fd to pipe_resource */
+       close(res->fd);
+--- a/src/vrend_winsys_egl.c
++++ b/src/vrend_winsys_egl.c
+@@ -650,45 +650,59 @@
+ #endif
+ }
+ 
+-void *virgl_egl_image_from_android_bridge(struct virgl_egl *egl,
+-   uint32_t width, uint32_t height, uint32_t format, uint64_t modifier,
+-   uint32_t planes, int fd, uint32_t stride, uint32_t offset, void **bridge)
++void *virgl_egl_android_bridge_open(uint32_t width, uint32_t height,
++   uint32_t format, uint64_t modifier, uint32_t planes, int fd,
++   uint32_t stride, uint32_t offset)
+ {
+-   *bridge=NULL;
+ #if defined(__ANDROID__) && defined(__aarch64__) && defined(ENABLE_VULKAN_DLOAD)
+-   const char *extensions=eglQueryString(egl->egl_display,EGL_EXTENSIONS);
+-   if (!virgl_egl_has_extension_in_string(extensions,"EGL_ANDROID_image_native_buffer") ||
+-       !virgl_egl_has_extension_in_string(extensions,"EGL_ANDROID_get_native_client_buffer") ||
+-       !virgl_has_egl_khr_gl_colorspace(egl)) return NULL;
+-   struct gb_android_image *g=gb_android_image_create(width,height,format,modifier,planes,fd,stride,offset);
+-   if (!g) return NULL;
++   return gb_android_bridge_open(width,height,format,modifier,planes,fd,stride,offset);
++#else
++   (void)width;(void)height;(void)format;(void)modifier;(void)planes;(void)fd;(void)stride;(void)offset;return NULL;
++#endif
++}
++
++/* True: *image exists and holds a complete frame. *image is created with the
++ * first complete frame and belongs to the caller from then on. */
++bool virgl_egl_android_bridge_refresh(struct virgl_egl *egl, void *bridge, void **image)
++{
++#if defined(__ANDROID__) && defined(__aarch64__) && defined(ENABLE_VULKAN_DLOAD)
++   struct gb_android_bridge *b=bridge;
++   if (!gb_android_bridge_admit(b)) return false;
+    glFinish();
+-   /* No frame yet is fine: readers skip this image until a refresh succeeds. */
+-   if (!gb_android_image_refresh(g) && g->failed) {gb_android_image_destroy(g);return NULL;}
+-   PFNEGLGETNATIVECLIENTBUFFERANDROIDPROC native=(PFNEGLGETNATIVECLIENTBUFFERANDROIDPROC)eglGetProcAddress("eglGetNativeClientBufferANDROID");
++   if (!gb_android_image_refresh(b->image)) return false;
++   if (*image) return true;
++   const char *extensions=eglQueryString(egl->egl_display,EGL_EXTENSIONS);
++   PFNEGLGETNATIVECLIENTBUFFERANDROIDPROC native=NULL;
++   if (virgl_egl_has_extension_in_string(extensions,"EGL_ANDROID_image_native_buffer") &&
++       virgl_egl_has_extension_in_string(extensions,"EGL_ANDROID_get_native_client_buffer") &&
++       virgl_has_egl_khr_gl_colorspace(egl))
++      native=(PFNEGLGETNATIVECLIENTBUFFERANDROIDPROC)eglGetProcAddress("eglGetNativeClientBufferANDROID");
+    const EGLint attrs[]={EGL_IMAGE_PRESERVED_KHR,EGL_TRUE,EGL_GL_COLORSPACE_KHR,EGL_GL_COLORSPACE_LINEAR_KHR,EGL_NONE};
+-   EGLImageKHR image=EGL_NO_IMAGE_KHR;
+-   if (native) image=eglCreateImageKHR(egl->egl_display,EGL_NO_CONTEXT,EGL_NATIVE_BUFFER_ANDROID,native(g->ahb),attrs);
+-   if (image==EGL_NO_IMAGE_KHR) {gb_image_log("native_egl_image",eglGetError(),width,height);gb_android_image_destroy(g);return NULL;}
+-   *bridge=g;return image;
++   EGLImageKHR created=EGL_NO_IMAGE_KHR;
++   if (native) created=eglCreateImageKHR(egl->egl_display,EGL_NO_CONTEXT,EGL_NATIVE_BUFFER_ANDROID,native(b->image->ahb),attrs);
++   if (created==EGL_NO_IMAGE_KHR) {
++      gb_image_log("native_egl_image",native?eglGetError():ENOTSUP,b->width,b->height);
++      gb_android_bridge_refuse(b);return false;
++   }
++   *image=created;return true;
+ #else
+-   (void)egl;(void)width;(void)height;(void)format;(void)modifier;(void)planes;(void)fd;(void)stride;(void)offset;return NULL;
++   (void)egl;(void)bridge;(void)image;return false;
+ #endif
+ }
+ 
+-bool virgl_egl_android_bridge_refresh(void *bridge)
++void virgl_egl_android_bridge_refuse(void *bridge)
+ {
+ #if defined(__ANDROID__) && defined(__aarch64__) && defined(ENABLE_VULKAN_DLOAD)
+-   glFinish();return gb_android_image_refresh(bridge);
++   gb_android_bridge_refuse(bridge);
+ #else
+-   (void)bridge;return false;
++   (void)bridge;
+ #endif
+ }
+ 
+ void virgl_egl_android_bridge_destroy(void *bridge)
+ {
+ #if defined(__ANDROID__) && defined(__aarch64__) && defined(ENABLE_VULKAN_DLOAD)
+-   gb_android_image_destroy(bridge);
++   gb_android_bridge_close(bridge);
+ #else
+    (void)bridge;
+ #endif
+--- a/src/vrend_winsys_egl.h
++++ b/src/vrend_winsys_egl.h
+@@ -68,10 +68,11 @@
+                                   const uint32_t *plane_strides,
+                                   const uint32_t *plane_offsets);
+ bool virgl_egl_android_bridge_required(struct virgl_egl *egl);
+-void *virgl_egl_image_from_android_bridge(struct virgl_egl *egl,
+-   uint32_t width, uint32_t height, uint32_t format, uint64_t modifier,
+-   uint32_t planes, int fd, uint32_t stride, uint32_t offset, void **bridge);
+-bool virgl_egl_android_bridge_refresh(void *bridge);
++void *virgl_egl_android_bridge_open(uint32_t width, uint32_t height,
++   uint32_t format, uint64_t modifier, uint32_t planes, int fd,
++   uint32_t stride, uint32_t offset);
++bool virgl_egl_android_bridge_refresh(struct virgl_egl *egl, void *bridge, void **image);
++void virgl_egl_android_bridge_refuse(void *bridge);
+ void virgl_egl_android_bridge_destroy(void *bridge);
+ 
+ void virgl_egl_image_destroy(struct virgl_egl *egl, void *image);

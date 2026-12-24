@@ -1,0 +1,55 @@
+{
+  "schema_version": 1,
+  "revision": 1,
+  "status": "draft",
+  "base_patch": "draft-bridge-reclaim-and-recovery.json",
+  "files": [
+    {
+      "path": "src/gb_android_image_bridge.h",
+      "sha256": "c11544b453d0b692f432076c94750c4319984cf318362edd505cabc1bbb43b07",
+      "result_sha256": "7dac2deaad759d7ca38e782106f0effb39d3d36d631b78b9488102c81c28e4d7"
+    },
+    {
+      "path": "src/vrend_renderer.c",
+      "sha256": "15e28337f7a3b7a5291e73487595e7497b9acca641e44f09ae22ac29d9c83fd9",
+      "result_sha256": "95c4033f94564acea5eaf4abd4c18fca7d055402d0c3f4052a23f29d8ae0d596"
+    },
+    {
+      "path": "src/vrend_winsys_egl.c",
+      "sha256": "0df818483b0fae8b6efb5ddc3498bd97e6859bbfbc34b90b243fff77a4671c98",
+      "result_sha256": "a72e6bcf032a2a008ce668cc6f78f6466131cfd8692ba24a61a6d982aa25b739"
+    },
+    {
+      "path": "src/vrend_winsys_egl.h",
+      "sha256": "296fa8ea4d2f8d7ccefefe358c8d03dcd88bae2cced59d571916b28b0b28877f",
+      "result_sha256": "40160fea498d0b71b2caa6c5cdf00d8d73209d5ca8bb37cb29ea438e50e49fe9"
+    }
+  ],
+  "patch_sha256": "bb00578dd91f1b90d2ad58f6c493f1e6d01f705ea593b88fe01a5e47aaede68e",
+  "scope": "Type a bridged resource even when its image cannot be imported yet, retry when another image is freed, and keep a refused buffer from invalidating the compositor context",
+  "activation": "Existing GB_ANDROID_IMAGE_BRIDGE_V1=diagnostic-linear-v1; no new variable",
+  "alternative_to": "native-import-transactional-staging.json; not designed to be combined with it",
+  "budget_changed": false,
+  "limitations": [
+    "A permanently refused buffer stays invisible and the client is not told.",
+    "A deferred buffer keeps one duplicated file descriptor until it is imported, refused or destroyed.",
+    "Combination with native-import-transactional-staging was only checked for textual application, with offsets."
+  ],
+  "host_validation": {
+    "environment": "Throwaway Debian 12 arm64 container, gcc 12.2, AddressSanitizer and UndefinedBehaviorSanitizer; Android NDK 27.1 clang, arm64 API 35, object compilation only",
+    "passed": [
+      "bridge lifecycle: 13 scenarios",
+      "software-rendered end to end: 6 scenarios through the real command decoder"
+    ],
+    "exact_apply_reverse_reapply": true,
+    "not_covered": "No real Android gralloc, Adreno driver, EGL_ANDROID image, crosvm process or guest took part. The GPU side of the bridge was a mock."
+  },
+  "host_mock_verified": true,
+  "android_objects_compiled": true,
+  "build_verified": false,
+  "installed": false,
+  "runtime_verified": false,
+  "presentation_verified": false,
+  "full_port_verified": false,
+  "license": "MIT; original source notices retained"
+}

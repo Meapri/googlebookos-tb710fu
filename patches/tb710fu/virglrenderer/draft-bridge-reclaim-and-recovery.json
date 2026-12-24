@@ -1,0 +1,60 @@
+{
+  "schema_version": 1,
+  "revision": 1,
+  "status": "draft",
+  "base_patch": "draft-resize-linear-preservation.json",
+  "files": [
+    {
+      "path": "src/gb_android_image_bridge.h",
+      "sha256": "0fabe5003937b6f0da1707d6f621dcb53235a51807b234ce0c81406d7d442e3f",
+      "result_sha256": "c11544b453d0b692f432076c94750c4319984cf318362edd505cabc1bbb43b07"
+    },
+    {
+      "path": "src/vrend_decode.c",
+      "sha256": "69da576fc7cfa52bbc99d7a61dc89188474b5ee2d76886f1cc7fc6cf1a7b5d29",
+      "result_sha256": "b90350f2620a53e4adb280db13e4ca7dd7cb0d360567bdef0ae06066a4135cab"
+    },
+    {
+      "path": "src/vrend_renderer.c",
+      "sha256": "0d7898f158423c5e5391e193cde09b7b978c2c506eed0281234076e1bba59a05",
+      "result_sha256": "15e28337f7a3b7a5291e73487595e7497b9acca641e44f09ae22ac29d9c83fd9"
+    },
+    {
+      "path": "src/vrend_winsys_egl.c",
+      "sha256": "1e4bcde3bfb7951e34a0f0299bb145e1ecd0c7342198114ad6a9ff01b781d6e6",
+      "result_sha256": "0df818483b0fae8b6efb5ddc3498bd97e6859bbfbc34b90b243fff77a4671c98"
+    }
+  ],
+  "patch_sha256": "87ab2c4e2a0122026c943803b9894816c7c55ef0045bc3e90d8942ff206c1ff7",
+  "scope": "Reclaim quarantined bridge images once their fence retires or the device is lost, make transient refresh failures recoverable, and skip a read instead of poisoning the compositor context",
+  "activation": "Existing GB_ANDROID_IMAGE_BRIDGE_V1=diagnostic-linear-v1; no new variable",
+  "supersedes_for_d93": "android-image-quarantine-reaper.json, whose base is D91 and whose patch does not apply to D93",
+  "also_applies_directly_to": "android-image-backing-budget.json (D93)",
+  "behavior_changes": [
+    "VK_ERROR_DEVICE_LOST counts as retired; the D91 reaper keeps such images until process exit",
+    "A producer timeout, a sync export failure or running out of memory no longer latches the image as failed",
+    "A read with nothing safe to sample returns EAGAIN; the command decoder skips that one command"
+  ],
+  "limitations": [
+    "A skipped draw leaves that surface out of the frame until the next redraw.",
+    "After a lost bridge device the image itself does not recover; the client has to attach a new buffer.",
+    "The first late producer still blocks the GL thread for up to two seconds.",
+    "GL or EGL context loss is not handled anywhere in vrend."
+  ],
+  "host_validation": {
+    "environment": "Throwaway Debian 12 arm64 container, gcc 12.2, AddressSanitizer and UndefinedBehaviorSanitizer; Android NDK 27.1 clang, arm64 API 35, object compilation only",
+    "passed": [
+      "bridge lifecycle: 10 scenarios"
+    ],
+    "exact_apply_reverse_reapply": true,
+    "not_covered": "No real Android gralloc, Adreno driver, EGL_ANDROID image, crosvm process or guest took part. The GPU side of the bridge was a mock."
+  },
+  "host_mock_verified": true,
+  "android_objects_compiled": true,
+  "build_verified": false,
+  "installed": false,
+  "runtime_verified": false,
+  "presentation_verified": false,
+  "full_port_verified": false,
+  "license": "MIT; original source notices retained"
+}

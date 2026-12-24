@@ -1,0 +1,365 @@
+--- a/src/gb_android_image_bridge.h
++++ b/src/gb_android_image_bridge.h
+@@ -10,6 +10,7 @@
+ #include <dlfcn.h>
+ #include <stdatomic.h>
+ #include <pthread.h>
++#include <time.h>
+ #include <inttypes.h>
+ #define GB_IMAGE_LAYOUT_DIAGNOSTICS 1
+ #include <sys/ioctl.h>
+@@ -82,7 +83,7 @@
+  * Counters are atomic, but a snapshot across counters is observational rather
+  * than transactional. Charged slots include allocation reservations; active
+  * counts allocated nonquarantined objects, including construction in progress.
+- * Quarantine here records D91's existing retention; this is not a reaper.
++ * Quarantined images leave the count when gb_android_image_reap() frees them.
+  */
+ static struct {
+    atomic_uint active, pending, quarantined, allocated, created, freed, slot_refused, backing_refused;
+@@ -202,6 +203,8 @@
+    VkFence fence;
+    int sync_fd, import_fd;
+    bool copied, pending, failed, blit;
++   bool producer_late; /* last producer wait timed out; probe without blocking */
++   struct gb_android_image *quarantine_next; /* gb_image_budget_lock */
+    bool diagnostic_counted, diagnostic_quarantined, diagnostic_pending;
+    uint64_t destination_bytes;
+    uint64_t backing_charge; /* Remains owned through all cleanup or quarantine. */
+@@ -245,24 +248,32 @@
+ #define GB_D(name) do { g->name = (PFN_vk##name)g->GetDeviceProcAddr(g->device, "vk" #name); if (!g->name) goto fail; } while (0)
+ #define GB_VK(stage, expression) do { VkResult r = (expression); if (r != VK_SUCCESS) { gb_image_diag_failure("vulkan_failure",stage,r,true,g->width,g->height); gb_image_log(stage, r, g->width, g->height); goto fail; } } while (0)
+ 
+-static void gb_android_image_destroy(struct gb_android_image *g)
++/* Nothing on the GPU uses this image any more. For this purpose the Vulkan
++ * specification ("Lost Device") makes VK_ERROR_DEVICE_LOST equal to VK_SUCCESS.
++ * NOT_READY, any other error and a missing query prove nothing. */
++static bool gb_image_retired(struct gb_android_image *g, VkResult *status)
+ {
+-   if (!g) return;
+-   /* Never free storage still referenced by an incomplete submission. Keep
+-    * its slot and <=64 MiB of bounded backing quarantined until process exit. */
+-   if (g->pending) {
+-      VkResult status=VK_NOT_READY;
+-      bool known=g->GetFenceStatus!=NULL;
+-      if (!known || (status=g->GetFenceStatus(g->device,g->fence))!=VK_SUCCESS) {
+-         if (g->diagnostic_counted && !g->diagnostic_quarantined) {
+-            atomic_fetch_sub(&gb_image_diag.active,1);atomic_fetch_add(&gb_image_diag.quarantined,1);
+-            g->diagnostic_quarantined=true;
+-            gb_image_diag_failure("destroy_quarantine","fence_status",known?status:0,known,g->width,g->height);
+-         }
+-         gb_image_log("quarantine_pending", -1, g->width, g->height);
+-         return;
+-      }
++   *status=VK_NOT_READY;
++   if (!g->GetFenceStatus || !g->device || !g->fence) return false;
++   *status=g->GetFenceStatus(g->device,g->fence);
++   return *status==VK_SUCCESS || *status==VK_ERROR_DEVICE_LOST;
++}
++
++/* Close the books on a retired submission. A lost device never copies again. */
++static void gb_image_settle(struct gb_android_image *g, VkResult status)
++{
++   if (g->diagnostic_pending) {atomic_fetch_sub(&gb_image_diag.pending,1);g->diagnostic_pending=false;}
++   g->pending=false;
++   if (status==VK_SUCCESS) g->copied=true;
++   else {
++      g->failed=true;
++      gb_image_diag_failure("refresh_failed","device_lost",status,true,g->width,g->height);
++      gb_image_log("device_lost",status,g->width,g->height);
+    }
++}
++
++static void gb_android_image_dispose(struct gb_android_image *g)
++{
+    if (g->device) {
+       if (g->fence && g->DestroyFence) g->DestroyFence(g->device,g->fence,NULL);
+       if (g->pool && g->DestroyCommandPool) g->DestroyCommandPool(g->device,g->pool,NULL);
+@@ -289,6 +300,55 @@
+       gb_image_diag_failure_budget("accounting_failure","release",EIO,false,0,0,backing_charge);
+ }
+ 
++/* Images whose owner is gone but whose last copy is not proven complete. Each
++ * keeps its slot and byte charge, so the list never exceeds GB_IMAGE_SLOTS. */
++static struct gb_android_image *gb_image_quarantine; /* gb_image_budget_lock */
++static void gb_image_quarantine_push(struct gb_android_image *g)
++{
++   pthread_mutex_lock(&gb_image_budget_lock);
++   g->quarantine_next=gb_image_quarantine;gb_image_quarantine=g;
++   pthread_mutex_unlock(&gb_image_budget_lock);
++}
++
++/* Dispose every quarantined image that has retired. Never waits: one fence
++ * query per image. Detaching the whole list first gives this caller sole
++ * ownership, so no driver call runs under the lock and none is freed twice. */
++static void gb_android_image_reap(void)
++{
++   pthread_mutex_lock(&gb_image_budget_lock);
++   struct gb_android_image *g=gb_image_quarantine;gb_image_quarantine=NULL;
++   pthread_mutex_unlock(&gb_image_budget_lock);
++   while (g) {
++      struct gb_android_image *next=g->quarantine_next;
++      VkResult status;
++      if (gb_image_retired(g,&status)) {
++         uint32_t width=g->width,height=g->height;
++         gb_android_image_dispose(g);
++         gb_image_log("quarantine_reaped",status,width,height);
++      } else gb_image_quarantine_push(g);
++      g=next;
++   }
++}
++
++/* The single owner gives up g here, whether or not it can be freed yet. */
++static void gb_android_image_destroy(struct gb_android_image *g)
++{
++   gb_android_image_reap();
++   if (!g) return;
++   VkResult status;
++   if (g->pending && !gb_image_retired(g,&status)) {
++      if (g->diagnostic_counted) {
++         atomic_fetch_sub(&gb_image_diag.active,1);atomic_fetch_add(&gb_image_diag.quarantined,1);
++         g->diagnostic_quarantined=true;
++      }
++      gb_image_diag_failure("destroy_quarantine","fence_status",status,g->GetFenceStatus!=NULL,g->width,g->height);
++      gb_image_log("quarantine_pending",-1,g->width,g->height);
++      gb_image_quarantine_push(g);
++      return;
++   }
++   gb_android_image_dispose(g);
++}
++
+ static uint32_t gb_image_memory_type(struct gb_android_image *g, uint32_t bits)
+ {
+    VkPhysicalDeviceMemoryProperties memory;
+@@ -325,6 +385,8 @@
+    /* Charge the complete imported FD, not the potentially smaller source
+     * image requirements. AHB allocation size is unknown until after allocate. */
+    uint64_t reservation=(uint64_t)bytes+GB_IMAGE_LIMIT;
++   /* Completed predecessors, e.g. of a resized swapchain, must not cost a slot. */
++   gb_android_image_reap();
+    enum gb_image_budget_result admitted=gb_image_budget_acquire(reservation);
+    if (admitted!=GB_IMAGE_BUDGET_OK) {
+       bool slots=admitted==GB_IMAGE_BUDGET_SLOTS;
+@@ -449,28 +511,60 @@
+    gb_image_log("create_failed",EINVAL,w,h);gb_android_image_destroy(g);return NULL;
+ }
+ 
+-static bool gb_android_image_refresh(struct gb_android_image *g)
++/* Wait for the producer's last write. The GL owner blocks for at most two
++ * seconds once; until the producer catches up again, later calls only probe. */
++static bool gb_image_producer_ready(struct gb_android_image *g)
+ {
+-   if (!g) return false;
+-   if (g->failed) {gb_image_diag_increment(&gb_image_diag.refresh_skipped);return false;}
+    struct dma_buf_export_sync_file sync={.flags=DMA_BUF_SYNC_READ,.fd=-1};
+-   int sync_result=ioctl(g->sync_fd,DMA_BUF_IOCTL_EXPORT_SYNC_FILE,&sync);
++   int sync_result;
++   do sync_result=ioctl(g->sync_fd,DMA_BUF_IOCTL_EXPORT_SYNC_FILE,&sync);
++   while (sync_result && errno==EINTR);
+    if (sync_result || sync.fd<0) {
+-      gb_image_diag_failure("refresh_sync_failed","sync_export",sync_result?errno:0,false,g->width,g->height);goto fail;
++      gb_image_diag_failure("refresh_sync_failed","sync_export",sync_result?errno:0,false,g->width,g->height);
++      return false;
+    }
+    struct pollfd poll_fd={.fd=sync.fd,.events=POLLIN};
+-   int ready=poll(&poll_fd,1,2000);close(sync.fd);
+-   if (ready!=1 || !(poll_fd.revents&POLLIN) || (poll_fd.revents&(POLLERR|POLLNVAL))) {
+-      gb_image_diag_failure("refresh_sync_failed","poll_ready",ready,false,g->width,g->height);goto fail;
++   struct timespec now;clock_gettime(CLOCK_MONOTONIC,&now);
++   int64_t deadline=(int64_t)now.tv_sec*1000+now.tv_nsec/1000000+(g->producer_late?0:2000);
++   int ready;
++   for (;;) {
++      clock_gettime(CLOCK_MONOTONIC,&now);
++      int64_t left=deadline-((int64_t)now.tv_sec*1000+now.tv_nsec/1000000);
++      ready=poll(&poll_fd,1,left>0?(int)left:0);
++      if (ready>=0 || errno!=EINTR) break;
+    }
++   close(sync.fd);
++   bool ok=ready==1 && (poll_fd.revents&POLLIN) && !(poll_fd.revents&(POLLERR|POLLNVAL));
++   if (!ok && !g->producer_late)
++      gb_image_diag_failure("refresh_sync_failed","poll_ready",ready,false,g->width,g->height);
++   g->producer_late=!ok;
++   return ok;
++}
++
++/* Vulkan failure without a submission in flight: running out of memory leaves
++ * every object usable, anything else retires this image for good. */
++#define GB_REFRESH_VK(name, expression) do { result=(expression); if (result!=VK_SUCCESS) { stage=name; goto vulkan_failed; } } while (0)
++
++/* Returns true when the destination may be sampled: it holds either the frame
++ * just copied or, after a recoverable failure, the last complete one. Returns
++ * false when it holds no complete frame or a copy may still be writing to it.
++ * The caller must then skip its read; the next call tries again. Only g->failed
++ * is permanent. */
++static bool gb_android_image_refresh(struct gb_android_image *g)
++{
++   if (!g) return false;
++   VkResult result;const char *stage;
++   if (g->pending && gb_image_retired(g,&result)) gb_image_settle(g,result);
++   if (g->failed || g->pending) {gb_image_diag_increment(&gb_image_diag.refresh_skipped);return false;}
++   if (!gb_image_producer_ready(g)) {gb_image_diag_increment(&gb_image_diag.refresh_failed);return g->copied;}
+    if (g->copied) {
+-      GB_VK("reset_fence",g->ResetFences(g->device,1,&g->fence));
+-      GB_VK("reset_command",g->ResetCommandBuffer(g->command,0));
++      GB_REFRESH_VK("reset_fence",g->ResetFences(g->device,1,&g->fence));
++      GB_REFRESH_VK("reset_command",g->ResetCommandBuffer(g->command,0));
+    }
+-   VkResult status=g->GetFenceStatus(g->device,g->fence);
+-   if (status!=VK_NOT_READY) {gb_image_diag_failure("refresh_fence_failed","before_submit",status,true,g->width,g->height);goto fail;}
++   result=g->GetFenceStatus(g->device,g->fence);
++   if (result!=VK_NOT_READY) {stage="before_submit";goto vulkan_failed;}
+    VkCommandBufferBeginInfo begin={.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,.flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+-   GB_VK("begin",g->BeginCommandBuffer(g->command,&begin));
++   GB_REFRESH_VK("begin",g->BeginCommandBuffer(g->command,&begin));
+    VkImageSubresourceRange range={.aspectMask=VK_IMAGE_ASPECT_COLOR_BIT,.levelCount=1,.layerCount=1};
+    VkImageMemoryBarrier barriers[2]={
+       {.sType=VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,.dstAccessMask=VK_ACCESS_TRANSFER_READ_BIT,.oldLayout=VK_IMAGE_LAYOUT_GENERAL,.newLayout=VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,.srcQueueFamilyIndex=VK_QUEUE_FAMILY_FOREIGN_EXT,.dstQueueFamilyIndex=g->family,.image=g->source,.subresourceRange=range},
+@@ -485,19 +579,33 @@
+    }
+    for (unsigned i=0;i<2;i++) {barriers[i].srcAccessMask=i?VK_ACCESS_TRANSFER_WRITE_BIT:VK_ACCESS_TRANSFER_READ_BIT;barriers[i].dstAccessMask=0;barriers[i].oldLayout=i?VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL:VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;barriers[i].newLayout=VK_IMAGE_LAYOUT_GENERAL;barriers[i].srcQueueFamilyIndex=g->family;barriers[i].dstQueueFamilyIndex=VK_QUEUE_FAMILY_FOREIGN_EXT;}
+    g->CmdPipelineBarrier(g->command,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,0,0,NULL,0,NULL,2,barriers);
+-   GB_VK("end",g->EndCommandBuffer(g->command));VkSubmitInfo submit={.sType=VK_STRUCTURE_TYPE_SUBMIT_INFO,.commandBufferCount=1,.pCommandBuffers=&g->command};
++   GB_REFRESH_VK("end",g->EndCommandBuffer(g->command));VkSubmitInfo submit={.sType=VK_STRUCTURE_TYPE_SUBMIT_INFO,.commandBufferCount=1,.pCommandBuffers=&g->command};
++   result=g->QueueSubmit(g->queue,1,&submit,g->fence);
++   /* Out of memory guarantees that nothing was queued. Any other error may have
++    * queued the copy, so treat it like a submission until the fence says no. */
++   if (result==VK_ERROR_OUT_OF_HOST_MEMORY || result==VK_ERROR_OUT_OF_DEVICE_MEMORY) {stage="submit";goto vulkan_failed;}
+    g->pending=true;
+    if (g->diagnostic_counted && !g->diagnostic_pending) {g->diagnostic_pending=true;atomic_fetch_add(&gb_image_diag.pending,1);}
+-   GB_VK("submit",g->QueueSubmit(g->queue,1,&submit,g->fence));
+-   GB_VK("wait",g->WaitForFences(g->device,1,&g->fence,VK_TRUE,2000000000ull));
+-   GB_VK("signalled",g->GetFenceStatus(g->device,g->fence));
+-   if (g->diagnostic_pending) {atomic_fetch_sub(&gb_image_diag.pending,1);g->diagnostic_pending=false;}
+-   gb_image_diag_increment(&gb_image_diag.refresh_ok);g->pending=false;g->copied=true;return true;
+-fail:
++   if (result!=VK_SUCCESS) {stage="submit";goto vulkan_failed;}
++   VkResult waited=g->WaitForFences(g->device,1,&g->fence,VK_TRUE,2000000000ull);
++   if (!gb_image_retired(g,&result)) {
++      /* Still running, for example across a suspend. The next call looks again. */
++      gb_image_diag_failure("refresh_deferred","wait",waited,true,g->width,g->height);
++      gb_image_log("refresh_deferred",waited,g->width,g->height);
++      gb_image_diag_increment(&gb_image_diag.refresh_failed);return false;
++   }
++   if (waited==VK_ERROR_DEVICE_LOST) result=waited;
++   gb_image_settle(g,result);
++   if (g->failed) {gb_image_diag_increment(&gb_image_diag.refresh_failed);return false;}
++   gb_image_diag_increment(&gb_image_diag.refresh_ok);return true;
++vulkan_failed:
++   gb_image_diag_failure("vulkan_failure",stage,result,true,g->width,g->height);
++   gb_image_log(stage,result,g->width,g->height);
+    gb_image_diag_increment(&gb_image_diag.refresh_failed);
+-   gb_image_diag_failure("refresh_failed","validation_or_driver",EIO,false,g->width,g->height);
+-   g->failed=true;gb_image_log("refresh_failed",EIO,g->width,g->height);return false;
++   if (result!=VK_ERROR_OUT_OF_HOST_MEMORY && result!=VK_ERROR_OUT_OF_DEVICE_MEMORY) g->failed=true;
++   return !g->failed && g->copied;
+ }
++#undef GB_REFRESH_VK
+ #undef GB_I
+ #undef GB_D
+ #undef GB_VK
+--- a/src/vrend_decode.c
++++ b/src/vrend_decode.c
+@@ -1943,6 +1943,10 @@
+       ret = decode_table[cmd](gdctx->grctx, buf, len);
+       if (!vrend_check_no_error(gdctx->grctx) && !ret)
+          ret = EINVAL;
++      /* A bridged client buffer had nothing safe to read. Skip this command and
++       * keep the ones for every other surface. */
++      if (ret == EAGAIN)
++         continue;
+       if (ret) {
+          vrend_printf("context %d failed to dispatch %s: %d\n",
+                gdctx->base.ctx_id, vrend_get_comand_name(cmd), ret);
+--- a/src/vrend_renderer.c
++++ b/src/vrend_renderer.c
+@@ -834,6 +834,9 @@
+       event,resource_id,result,has_sub?"true":"false",switched?"true":"false");
+ }
+ 
++/* EAGAIN means "nothing safe to read right now". One client's late, lost or
++ * broken buffer is not a compositor error: only the operation that needs it is
++ * skipped. Never set ctx->in_error here, vrend has no way to clear it again. */
+ static int gb_android_resource_read(struct vrend_context *ctx, struct vrend_resource *res)
+ {
+    if (!res || !res->gb_android_image) return 0;
+@@ -842,9 +845,8 @@
+    switched=ctx->sub && vrend_hw_switch_context(ctx,true);
+    if (switched && virgl_egl_android_bridge_refresh(res->gb_android_image)) return 0;
+ #endif
+-   gb_android_renderer_failure("resource_read_failed",res->id,EIO,ctx->sub!=NULL,switched);
+-   vrend_report_context_error(ctx,VIRGL_ERROR_CTX_ILLEGAL_RESOURCE,res->id);
+-   return EIO;
++   gb_android_renderer_failure("resource_read_skipped",res->id,EAGAIN,ctx->sub!=NULL,switched);
++   return EAGAIN;
+ }
+ static bool gb_android_framebuffer_writable(struct vrend_context *ctx)
+ {
+@@ -872,7 +874,8 @@
+          if (!res || !res->gb_android_image) continue;
+          bool duplicate=false;for (unsigned j=0;j<n;j++) if (seen[j]==res) duplicate=true;
+          if (duplicate) continue;
+-         if (n==4 || gb_android_resource_read(ctx,res)) return EIO;
++         if (n==4) return EIO;
++         if (gb_android_resource_read(ctx,res)) return EAGAIN;
+          seen[n++]=res;*active=true;
+       }
+    }
+@@ -5587,7 +5590,8 @@
+       vrend_finish_context_switch(ctx);
+ 
+    if (!gb_android_framebuffer_writable(ctx)) return EROFS;
+-   if (gb_android_shader_reads(ctx,&gb_read.active)) return EIO;
++   int gb_reads=gb_android_shader_reads(ctx,&gb_read.active);
++   if (gb_reads) return gb_reads==EAGAIN?EAGAIN:EIO;
+ 
+    vrend_update_frontface_state(sub_ctx);
+    if (ctx->sub->stencil_state_dirty)
+@@ -9177,7 +9181,7 @@
+ 
+    if (res->gb_android_image) {
+       if (transfer_mode!=VIRGL_TRANSFER_FROM_HOST) return EROFS;
+-      if (gb_android_resource_read(ctx,res)) return EIO;
++      if (gb_android_resource_read(ctx,res)) return EAGAIN;
+       gb_read.active=true;
+    }
+ 
+@@ -9234,7 +9238,8 @@
+       return EINVAL;
+    }
+ 
+-   if (res->gb_android_image && (transfer_mode!=VIRGL_TRANSFER_FROM_HOST || gb_android_resource_read(ctx,res))) return EIO;
++   if (res->gb_android_image && transfer_mode!=VIRGL_TRANSFER_FROM_HOST) return EIO;
++   if (gb_android_resource_read(ctx,res)) return EAGAIN;
+    gb_read.active=res->gb_android_image!=NULL;
+ 
+    if (!check_transfer_iovec(res, info)) {
+@@ -9322,7 +9327,7 @@
+       return EINVAL;
+    }
+    if (dst_res->gb_android_image) return EROFS;
+-   if (gb_android_resource_read(ctx,src_res)) return EIO;
++   if (gb_android_resource_read(ctx,src_res)) return EAGAIN;
+    gb_read.active=src_res->gb_android_image!=NULL;
+ 
+ 
+@@ -9399,7 +9404,7 @@
+       return EINVAL;
+    }
+    if (dst_res->gb_android_image) return EROFS;
+-   if (gb_android_resource_read(ctx,src_res)) return EIO;
++   if (gb_android_resource_read(ctx,src_res)) return EAGAIN;
+    gb_read.active=src_res->gb_android_image!=NULL;
+ 
+ 
+--- a/src/vrend_winsys_egl.c
++++ b/src/vrend_winsys_egl.c
+@@ -663,7 +663,8 @@
+    struct gb_android_image *g=gb_android_image_create(width,height,format,modifier,planes,fd,stride,offset);
+    if (!g) return NULL;
+    glFinish();
+-   if (!gb_android_image_refresh(g)) {gb_android_image_destroy(g);return NULL;}
++   /* No frame yet is fine: readers skip this image until a refresh succeeds. */
++   if (!gb_android_image_refresh(g) && g->failed) {gb_android_image_destroy(g);return NULL;}
+    PFNEGLGETNATIVECLIENTBUFFERANDROIDPROC native=(PFNEGLGETNATIVECLIENTBUFFERANDROIDPROC)eglGetProcAddress("eglGetNativeClientBufferANDROID");
+    const EGLint attrs[]={EGL_IMAGE_PRESERVED_KHR,EGL_TRUE,EGL_GL_COLORSPACE_KHR,EGL_GL_COLORSPACE_LINEAR_KHR,EGL_NONE};
+    EGLImageKHR image=EGL_NO_IMAGE_KHR;

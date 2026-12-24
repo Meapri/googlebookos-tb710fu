@@ -1,0 +1,71 @@
+{
+  "schema_version": 1,
+  "revision": 1,
+  "status": "draft",
+  "base_patch": "android-image-backing-budget.json",
+  "files": [
+    {
+      "path": "src/venus/vkr_device_memory.c",
+      "sha256": "69c91b7cfd4fcf274aad90333c427b7652c35295272c270b9df75a25db66c64e",
+      "result_sha256": "d04a57a9bbfbb54964f6328ebabf47f07391708f8648bb92f0e0d342a5df8a76"
+    },
+    {
+      "path": "src/venus/vkr_device_memory.h",
+      "sha256": "85f4a964d60b0084edcf1e821172359817086988a573075624b0e9711580114c",
+      "result_sha256": "551d7328241e653ae2fec084898d18026c95f15100f9518543ddc789951fccf7"
+    },
+    {
+      "path": "src/venus/vkr_image.c",
+      "sha256": "e0b2cd34c7b54aab0ef1e49c121b152b4892d3bb317813ab2af7d43009d4e35e",
+      "result_sha256": "6c06a8924540625cdec21c536b7fe5a3fac84fad22890b5faa6eac39511d252d"
+    },
+    {
+      "path": "src/venus/vkr_image.h",
+      "sha256": "5856cc1770390c7de54e0aa7d0af69dd12380e99eb5204d833bd26b8b14bd636",
+      "result_sha256": "f9d62d794a5edf2800e3d4803fb734b5d15aae17f05ffdc4ab794bc7367b2014"
+    },
+    {
+      "path": "src/venus/vkr_renderer.c",
+      "sha256": "a85d47c02da6a5ffcc70ade9b460edf6a9427ebcf09653c48eb497ab7af0815d",
+      "result_sha256": "7bafb00dad62837e239ead2bdbdb44030cd3bc979067a599e26b232b6e768acf"
+    },
+    {
+      "path": "src/virgl_resource.h",
+      "sha256": "6723ee73f20c99d239e7a9f97d261791b904af79ca8c240fc7ab996926d255bf",
+      "result_sha256": "583c86100ba21bb289fa00c0547c1d43229ae794f4ddfd60a3c742408c0b7dd0"
+    },
+    {
+      "path": "src/vrend_renderer.c",
+      "sha256": "6ce1cff7da33fb0f7a07b51ebd169ad8910758eef1a1301b2ca6f7e191236029",
+      "result_sha256": "0d7898f158423c5e5391e193cde09b7b978c2c506eed0281234076e1bba59a05"
+    }
+  ],
+  "patch_sha256": "6c18429c1164d163120f2ce61251d46e4a7a24750f491b25d0be674f025ec68c",
+  "scope": "Carry a host-driver-verified LINEAR layout from the Venus dedicated image to the vrend importer, so a buffer that Mesa relabelled DRM_FORMAT_MOD_INVALID after a resize is imported as what it really is",
+  "activation": "GB_ANDROID_IMAGE_BRIDGE_V1=diagnostic-linear-v1 and additionally GB_ANDROID_IMAGE_LINEAR_PROOF_V1=venus-dedicated-linear-v1 in the VMM environment",
+  "implicit_modifiers_accepted": false,
+  "invalid_modifier_policy": "INVALID stays unknown and refused. It is replaced only when the host driver reported LINEAR for the single image the memory is dedicated to, and extent, pitch and offset all match.",
+  "default_behavior_changed": false,
+  "limitations": [
+    "The guest-side fix, mesa/guest-wayland-explicit-feedback, is the preferred repair; this covers clients that still take the modifier-less path.",
+    "Whether the TB710FU guest really sends one LINEAR modifier and a dedicated allocation on this path was read from the pinned Mesa sources, not observed on the device.",
+    "Works only with GB_VENUS_GUEST_VRAM_V1=host. With guest VRAM the memory reaches the host as an import, so no proof is recorded and INVALID stays refused.",
+    "Nothing in this repository sets GB_ANDROID_IMAGE_LINEAR_PROOF_V1 yet; crosvm_runtime_adapter.rs has to clear any inherited value and set it together with the bridge variable."
+  ],
+  "host_validation": {
+    "environment": "Throwaway Debian 12 arm64 container, gcc 12.2, AddressSanitizer and UndefinedBehaviorSanitizer; Android NDK 27.1 clang, arm64 API 35, object compilation only",
+    "passed": [
+      "linear layout proof: 1 program, all create-info refusals plus DMABUF and OPAQUE export"
+    ],
+    "exact_apply_reverse_reapply": true,
+    "not_covered": "No real Android gralloc, Adreno driver, EGL_ANDROID image, crosvm process or guest took part. The GPU side of the bridge was a mock."
+  },
+  "host_mock_verified": true,
+  "android_objects_compiled": true,
+  "build_verified": false,
+  "installed": false,
+  "runtime_verified": false,
+  "presentation_verified": false,
+  "full_port_verified": false,
+  "license": "MIT; original source notices retained"
+}

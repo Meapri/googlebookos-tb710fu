@@ -1,0 +1,262 @@
+--- a/src/venus/vkr_device_memory.c
++++ b/src/venus/vkr_device_memory.c
+@@ -10,6 +10,7 @@
+ #include "venus-protocol/vn_protocol_renderer_transport.h"
+ 
+ #include "vkr_device_memory_gen.h"
++#include "vkr_image.h"
+ #include "vkr_metal_helpers.h"
+ #include "vkr_physical_device.h"
+ 
+@@ -457,6 +458,20 @@
+          valid_fd_types |= 1 << VIRGL_RESOURCE_FD_DMABUF;
+    }
+ 
++   /* A dedicated allocation can only be bound to its image, at offset 0, so the
++    * image's layout is the layout of the whole allocation. Imported memory was
++    * written by someone else and proves nothing. Read this before the handles
++    * in args are replaced.
++    */
++   struct virgl_resource_linear_layout linear = { 0 };
++   const VkMemoryDedicatedAllocateInfo *dedicated =
++      vkr_find_struct(alloc_info->pNext, VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO);
++   if (dedicated && !res_info) {
++      const struct vkr_image *img = vkr_image_from_handle(dedicated->image);
++      if (img)
++         linear = img->linear;
++   }
++
+    struct vkr_device_memory *mem = vkr_device_memory_create_and_add(ctx, args);
+    if (trace)
+       vkr_log("GB-VENUS-ALLOC: stage=memory_object_create result=%d", args->ret);
+@@ -474,6 +489,7 @@
+    mem->mtl_shm = mtl_shm;
+    mem->allocation_size = alloc_info->allocationSize;
+    mem->memory_type_index = mem_type_index;
++   mem->linear = linear;
+ }
+ 
+ static void
+@@ -632,7 +648,7 @@
+    const bool can_export_opaque = mem->valid_fd_types & (1 << VIRGL_RESOURCE_FD_OPAQUE);
+    enum virgl_resource_fd_type fd_type;
+    VkExternalMemoryHandleTypeFlagBits handle_type;
+-   struct virgl_resource_vulkan_info vulkan_info;
++   struct virgl_resource_vulkan_info vulkan_info = { 0 };
+    if (blob_flags & VIRGL_RENDERER_BLOB_FLAG_USE_CROSS_DEVICE) {
+       if (!can_export_dma_buf) {
+          vkr_log("mem cannot export to dma_buf for cross device blob sharing");
+@@ -702,6 +718,7 @@
+          close(fd);
+          return false;
+       }
++      vulkan_info.linear = mem->linear;
+    }
+ 
+    mem->exported = true;
+--- a/src/venus/vkr_device_memory.h
++++ b/src/venus/vkr_device_memory.h
+@@ -8,6 +8,8 @@
+ 
+ #include "vkr_common.h"
+ 
++#include "virgl_resource.h"
++
+ struct gbm_bo;
+ struct vkr_mtl_shm;
+ 
+@@ -32,6 +34,9 @@
+ 
+    uint64_t allocation_size;
+    uint32_t memory_type_index;
++
++   /* copied from the dedicated image, which may be destroyed first */
++   struct virgl_resource_linear_layout linear;
+ 
+    bool exported;
+ };
+--- a/src/venus/vkr_image.c
++++ b/src/venus/vkr_image.c
+@@ -8,7 +8,79 @@
+ #include "vkr_image_gen.h"
+ #include "vkr_physical_device.h"
+ 
++/* Mesa's modifier-less WSI path (wsi_info->scanout) makes guest Venus request
++ * exactly one modifier, LINEAR, and then publishes the buffer to the compositor
++ * as DRM_FORMAT_MOD_INVALID. The label is lost, the layout is not. Record what
++ * the host driver reports so the importer does not have to trust the label.
++ */
+ static void
++vkr_image_record_linear_layout(struct vkr_device *dev,
++                               struct vkr_image *img,
++                               const VkImageCreateInfo *info)
++{
++   const char *mode = getenv("GB_ANDROID_IMAGE_LINEAR_PROOF_V1");
++   if (!mode || strcmp(mode, "venus-dedicated-linear-v1"))
++      return;
++
++   const VkImageDrmFormatModifierListCreateInfoEXT *list = vkr_find_struct(
++      info->pNext, VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT);
++   if (info->tiling != VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT || !list ||
++       list->drmFormatModifierCount != 1 ||
++       list->pDrmFormatModifiers[0] != 0 /* DRM_FORMAT_MOD_LINEAR */)
++      return;
++
++   /* Mesa's WSI always sets ALIAS, and the other two for mutable swapchains.
++    * None of them changes the memory layout. */
++   const VkImageCreateFlags harmless = VK_IMAGE_CREATE_ALIAS_BIT |
++                                       VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT |
++                                       VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
++   if ((info->flags & ~harmless) || info->imageType != VK_IMAGE_TYPE_2D ||
++       info->extent.depth != 1 || info->mipLevels != 1 || info->arrayLayers != 1 ||
++       info->samples != VK_SAMPLE_COUNT_1_BIT)
++      return;
++
++   switch (info->format) {
++   case VK_FORMAT_R8G8B8A8_UNORM:
++   case VK_FORMAT_R8G8B8A8_SRGB:
++   case VK_FORMAT_B8G8R8A8_UNORM:
++   case VK_FORMAT_B8G8R8A8_SRGB:
++      break;
++   default:
++      return;
++   }
++
++   struct vn_device_proc_table *vk = &dev->proc_table;
++   if (!vk->GetImageDrmFormatModifierPropertiesEXT || !vk->GetImageSubresourceLayout)
++      return;
++
++   VkDevice device = dev->base.handle.device;
++   VkImage image = img->base.handle.image;
++   VkImageDrmFormatModifierPropertiesEXT props = {
++      .sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_PROPERTIES_EXT,
++      .drmFormatModifier = UINT64_MAX,
++   };
++   if (vk->GetImageDrmFormatModifierPropertiesEXT(device, image, &props) != VK_SUCCESS ||
++       props.drmFormatModifier != 0 /* DRM_FORMAT_MOD_LINEAR */)
++      return;
++
++   const VkImageSubresource plane = {
++      .aspectMask = VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT,
++   };
++   VkSubresourceLayout layout = { 0 };
++   vk->GetImageSubresourceLayout(device, image, &plane, &layout);
++   if (layout.rowPitch < (uint64_t)info->extent.width * 4)
++      return;
++
++   img->linear = (struct virgl_resource_linear_layout){
++      .proven = true,
++      .width = info->extent.width,
++      .height = info->extent.height,
++      .row_pitch = layout.rowPitch,
++      .offset = layout.offset,
++   };
++}
++
++static void
+ vkr_dispatch_vkCreateImage(struct vn_dispatch_context *dispatch,
+                            struct vn_command_vkCreateImage *args)
+ {
+@@ -31,7 +103,12 @@
+     * situation because the app does not consider the memory external.
+     */
+ 
+-   vkr_image_create_and_add(dispatch->data, args);
++   /* args->device is replaced by the driver handle below */
++   struct vkr_device *dev = vkr_device_from_handle(args->device);
++
++   struct vkr_image *img = vkr_image_create_and_add(dispatch->data, args);
++   if (img)
++      vkr_image_record_linear_layout(dev, img, args->pCreateInfo);
+ }
+ 
+ static void
+--- a/src/venus/vkr_image.h
++++ b/src/venus/vkr_image.h
+@@ -8,8 +8,13 @@
+ 
+ #include "vkr_common.h"
+ 
++#include "virgl_resource.h"
++
+ struct vkr_image {
+    struct vkr_object base;
++
++   /* host-verified layout of a LINEAR-only 32bpp WSI image, else !proven */
++   struct virgl_resource_linear_layout linear;
+ };
+ VKR_DEFINE_OBJECT_CAST(image, VK_OBJECT_TYPE_IMAGE, VkImage)
+ 
+--- a/src/venus/vkr_renderer.c
++++ b/src/venus/vkr_renderer.c
+@@ -229,6 +229,8 @@
+    if (blob.type == VIRGL_RESOURCE_FD_OPAQUE) {
+       assert(out_vulkan_info);
+       *out_vulkan_info = blob.vulkan_info;
++   } else if (blob.type == VIRGL_RESOURCE_FD_DMABUF && out_vulkan_info) {
++      out_vulkan_info->linear = blob.vulkan_info.linear;
+    }
+ 
+    return true;
+--- a/src/virgl_resource.h
++++ b/src/virgl_resource.h
+@@ -25,6 +25,7 @@
+ #ifndef VIRGL_RESOURCE_H
+ #define VIRGL_RESOURCE_H
+ 
++#include <stdbool.h>
+ #include <stdint.h>
+ 
+ struct iovec;
+@@ -68,6 +69,18 @@
+    uint8_t driver_uuid[16];
+    uint64_t allocation_size;
+    uint32_t memory_type_index;
++
++   /* Valid for DMABUF fds, unlike the fields above. Set only when the host
++    * driver itself reported DRM_FORMAT_MOD_LINEAR for the single image this
++    * memory is dedicated to. A guest-supplied modifier never sets it.
++    */
++   struct virgl_resource_linear_layout {
++      bool proven;
++      uint32_t width;
++      uint32_t height;
++      uint64_t row_pitch;
++      uint64_t offset;
++   } linear;
+ };
+ 
+ /**
+--- a/src/vrend_renderer.c
++++ b/src/vrend_renderer.c
+@@ -12368,6 +12368,21 @@
+    return NULL;
+ }
+ 
++/* INVALID stays "unknown". It is replaced by LINEAR only when the host driver
++ * that allocated this very fd reported LINEAR with the same extent, pitch and
++ * offset. Any other combination keeps the guest's value and is refused later.
++ */
++static uint64_t gb_android_effective_modifier(const struct virgl_resource *res,
++   const struct vrend_renderer_resource_set_type_args *args)
++{
++   const struct virgl_resource_linear_layout *linear=&res->vulkan_info.linear;
++   if (args->modifier==DRM_FORMAT_MOD_INVALID && linear->proven && args->plane_count==1 &&
++       args->width==linear->width && args->height==linear->height &&
++       args->plane_strides[0]==linear->row_pitch && args->plane_offsets[0]==linear->offset)
++      return 0; /* DRM_FORMAT_MOD_LINEAR */
++   return args->modifier;
++}
++
+ int
+ vrend_renderer_pipe_resource_set_type(struct vrend_context *ctx,
+                                       uint32_t res_id,
+@@ -12446,7 +12461,7 @@
+       if (android_bridge) {
+          if (args->format!=VIRGL_FORMAT_R8G8B8A8_UNORM && args->format!=VIRGL_FORMAT_B8G8R8A8_UNORM &&
+              args->format!=VIRGL_FORMAT_R8G8B8X8_UNORM && args->format!=VIRGL_FORMAT_B8G8R8X8_UNORM) {FREE(gr);return EINVAL;}
+-         gr->egl_image=virgl_egl_image_from_android_bridge(egl,args->width,args->height,drm_format,args->modifier,args->plane_count,res->fd,args->plane_strides[0],args->plane_offsets[0],&gr->gb_android_image);
++         gr->egl_image=virgl_egl_image_from_android_bridge(egl,args->width,args->height,drm_format,gb_android_effective_modifier(res,args),args->plane_count,res->fd,args->plane_strides[0],args->plane_offsets[0],&gr->gb_android_image);
+       } else {
+       gr->egl_image = virgl_egl_image_from_dmabuf(egl,
+                                                   args->width,
