@@ -252,7 +252,9 @@ pub fn capture(d: &dyn Device, dir: &Path) -> Result<Layout> {
             }
             let name = String::from_utf16(
                 &e[56..128]
-                    .chunks_exact(2)
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
                     .map(|b| u16::from_le_bytes([b[0], b[1]]))
                     .take_while(|c| *c != 0)
                     .collect::<Vec<_>>(),
@@ -343,7 +345,7 @@ pub fn capture(d: &dyn Device, dir: &Path) -> Result<Layout> {
                 .context("LP offset overflow")?,
         )
         .context("LP partition bounds")?;
-    for p in parts.chunks_exact(52) {
+    for p in parts.as_chunks::<52>().0 {
         ensure!(
             u32le(p, 36)? == 1,
             "LP attributes indicate snapshot, slot suffixing or unsupported writable partition"

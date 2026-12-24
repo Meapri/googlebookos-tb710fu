@@ -493,11 +493,28 @@ fn lock_work(work: &Path) -> Result<File> {
         .context("another installer owns this work directory")?;
     Ok(lock)
 }
-fn preflight(work: &Path, device: &dyn Device, plan: &Plan, original_avb: bool) -> Result<()> {
+/// Host tools must match preparation exactly. Name differences such as a forgotten
+/// --python or --libusb option.
+fn same_tools(current: &Value, prepared: &Value) -> Result<()> {
+    let keys: BTreeSet<&String> = [current, prepared]
+        .into_iter()
+        .filter_map(Value::as_object)
+        .flat_map(|tools| tools.keys())
+        .collect();
+    let changes: Vec<_> = keys
+        .into_iter()
+        .filter(|key| current.get(key) != prepared.get(key))
+        .map(|key| format!("{key}: prepared {}, now {}", prepared[key], current[key]))
+        .collect();
     ensure!(
-        device.tools()? == plan.tools["edl"],
-        "EDL tools changed since preparation"
+        current == prepared,
+        "EDL tools changed since preparation; use the same options or prepare again ({})",
+        changes.join("; ")
     );
+    Ok(())
+}
+fn preflight(work: &Path, device: &dyn Device, plan: &Plan, original_avb: bool) -> Result<()> {
+    same_tools(&device.tools()?, &plan.tools["edl"])?;
     ensure!(
         device.identity()? == plan.layout.identity,
         "wrong UFS identity"
@@ -604,9 +621,10 @@ pub fn reset(work: &Path, device: &dyn Device) -> Result<()> {
                 .is_some_and(|a| a.len() == PARTITIONS.len()),
         "reset requires this plan's completed verified flash"
     );
+    same_tools(&device.tools()?, &p.tools["edl"])?;
     ensure!(
-        device.tools()? == p.tools["edl"] && device.identity()? == p.layout.identity,
-        "device or tools differ"
+        device.identity()? == p.layout.identity,
+        "wrong UFS identity"
     );
     device.reset()
 }
@@ -688,6 +706,23 @@ mod tests {
         t.get_mut("vbmeta").unwrap().info["descriptors"][1]["sha256"] =
             json!("different-stock-recovery");
         assert!(select_rollback(&c, &t).is_err());
+    }
+    #[test]
+    fn changed_tools_are_refused_and_named() {
+        let prepared = json!({"python":"Python 3.12.16","libusb":null,"edl_commit":"x"});
+        assert!(same_tools(&prepared, &prepared).is_ok());
+        let mut current = prepared.clone();
+        current["libusb"] = json!("/opt/libusb.dylib");
+        let error = same_tools(&current, &prepared).unwrap_err().to_string();
+        assert!(
+            error.contains("libusb: prepared null, now \"/opt/libusb.dylib\""),
+            "{error}"
+        );
+        assert!(!error.contains("Python 3.12.16"), "{error}");
+        // A missing field, or a plan without tool records, is also a difference.
+        current = json!({"python":"Python 3.12.16","libusb":null});
+        assert!(same_tools(&current, &prepared).is_err());
+        assert!(same_tools(&prepared, &Value::Null).is_err());
     }
     #[test]
     fn malformed_avb_input_returns_an_error() {

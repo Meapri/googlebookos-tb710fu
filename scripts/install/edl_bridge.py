@@ -2,17 +2,90 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # Subprocess adapter to B. Kerler's GPLv3 EDL client. See third_party/edl-bridge.
 """Private JSON protocol for gb-install. No arbitrary XML, erase or slot commands."""
+import ctypes
 import json
 import os
 from pathlib import Path
+import platform
 import re
 import runpy
 import sys
+
+# Homebrew prefixes: Apple Silicon, then Intel (also used under Rosetta).
+HOMEBREW_PREFIXES = ("/opt/homebrew", "/usr/local")
+MIN_CLIENT_PYTHON = (3, 10)  # requires-python of the pinned EDL client.
+MAX_CONNECT_FAILURES = 10  # The client retries about once per second, forever.
 
 
 def require(condition, message):
     if not condition:
         raise RuntimeError(message)
+
+
+def describe_python():
+    return f"{platform.machine()} Python {platform.python_version()} ({sys.executable})"
+
+
+def libusb_problem(path):
+    """Why this process cannot use a library, or None. Loading it is the only
+    reliable architecture check: Homebrew's library must match Python, not macOS."""
+    try:
+        library = ctypes.CDLL(path)
+    except OSError as error:
+        return (str(error).splitlines() or ["load failed"])[0][:400]
+    return None if hasattr(library, "libusb_init") else "not a libusb-1.0 library"
+
+
+def find_backend(get_backend, explicit=None, system=sys.platform, machine=None):
+    """An explicit library is used or refused, never replaced by another one.
+    macOS otherwise tries absolute Homebrew paths: SIP strips DYLD_* variables
+    from /bin/sh and Apple's Python, and only some Pythons search Homebrew."""
+    if explicit:
+        path = os.path.abspath(explicit) if os.path.isfile(explicit) else explicit
+        problem = libusb_problem(path)
+        require(problem is None, f"--libusb {explicit} is unusable by {describe_python()}: {problem}")
+        backend = get_backend(find_library=lambda _: path)
+        require(backend is not None, f"--libusb {explicit} could not be initialized")
+        return backend
+    tried = []
+    if system == "darwin":
+        prefixes = HOMEBREW_PREFIXES
+        if (machine or platform.machine()) == "x86_64":
+            prefixes = prefixes[::-1]
+        for prefix in prefixes:
+            path = f"{prefix}/lib/libusb-1.0.dylib"
+            problem = libusb_problem(path) if os.path.isfile(path) else "not installed"
+            if problem is None:
+                backend = get_backend(find_library=lambda _, path=path: path)
+                if backend is not None:
+                    return backend
+                problem = "could not be initialized"
+            tried.append(f"\n  {path}: {problem}")
+    backend = get_backend()
+    hint = ("; run 'brew install libusb' with a Homebrew matching Python's architecture, or supply --libusb"
+            if system == "darwin" else "; install it or supply --libusb")
+    require(backend is not None, f"libusb-1.0 unavailable to {describe_python()}{hint}" + "".join(tried))
+    return backend
+
+
+def missing_dependency(error, client):
+    """Explain an import failure. The client's fallback imports hide the first one."""
+    while isinstance(error.__context__, ImportError):
+        error = error.__context__
+    windows = os.name == "nt"
+    python = r"edl-python\Scripts\python.exe" if windows else "edl-python/bin/python"
+    message = f"{describe_python()} cannot import the EDL client's dependencies: {error}\n"
+    needed = ".".join(map(str, MIN_CLIENT_PYTHON))
+    if sys.version_info < MIN_CLIENT_PYTHON:
+        message += (f"The EDL client needs Python {needed} or newer"
+                    + ("; Apple's python3 is older, so use for example 'brew install python'.\n"
+                       if sys.platform == "darwin" else ".\n"))
+    return message + (
+        f"With Python {needed} or newer, create an environment and pass it with --python:\n"
+        f"  {'python' if windows else 'python3'} -m venv edl-python\n"
+        f"  {python} -m pip install -r \"{Path(client) / 'requirements.txt'}\"\n"
+        f"  gb-install ... --python {python}\n"
+        "Packages from 'pip install --user' are ignored because the bridge runs isolated.")
 
 
 def storage_identity(fh):
@@ -113,17 +186,24 @@ def main(request, response_path):
     from edlclient.Library.firehose import firehose
     from edlclient.Library.firehose_client import firehose_client
 
-    library = request.get("libusb")
-    backend = usb.backend.libusb1.get_backend(find_library=lambda _: library) if library else usb.backend.libusb1.get_backend()
-    require(backend is not None, "libusb-1.0 unavailable; install it or supply --libusb")
+    # pyusb caches this backend; the client's own lookup only knows a Linux name.
+    backend = find_backend(usb.backend.libusb1.get_backend, request.get("libusb"))
     original_connect = usb_class.connect
+    failures = 0
 
     def connect(self, *args, **kwargs):
+        nonlocal failures
         self.backend = backend
         devices = list(usb.core.find(find_all=True, idVendor=0x05c6, idProduct=0x9008, backend=backend))
-        require(len(devices) == 1, "connect exactly one EDL/9008 device; no loader uploaded")
+        require(len(devices) == 1,
+                f"connect exactly one EDL/9008 device; no loader uploaded ({len(devices)} found)")
         self.portconfig = [[0x05c6, 0x9008, -1]]
-        return original_connect(self, *args, **kwargs)
+        connected = original_connect(self, *args, **kwargs)
+        failures = 0 if connected else failures + 1
+        require(failures < MAX_CONNECT_FAILURES,
+                "the EDL/9008 device is visible but its USB interface cannot be opened; no loader uploaded. "
+                "Close other EDL tools and check the USB driver or permissions")
+        return connected
 
     usb_class.connect = connect
     original_xmlsend = firehose.xmlsend
@@ -147,12 +227,17 @@ def main(request, response_path):
 
 
 if __name__ == "__main__":
+    request = {}
     try:
         require(len(sys.argv) == 3, "expected request and response paths")
         request_path, response_path = sys.argv[1:]
         require(Path(request_path).stat().st_size <= 65536, "oversized bridge request")
         with open(request_path, encoding="utf-8") as source:
-            main(json.load(source), response_path)
+            request = json.load(source)
+        main(request, response_path)
+    except ImportError as error:
+        print("EDL bridge blocked: " + missing_dependency(error, request.get("client", "edl-host")), file=sys.stderr)
+        sys.exit(1)
     except Exception as error:
         print("EDL bridge blocked: " + str(error), file=sys.stderr)
         sys.exit(1)

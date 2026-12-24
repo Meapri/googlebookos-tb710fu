@@ -65,6 +65,17 @@ impl Range {
             .context("sector range overflow")
     }
 }
+/// Time allowed for one bridge process. It is killed at the limit, so a large
+/// image on a slow USB link needs longer than the fixed allowance.
+fn operation_timeout(program_bytes: u64) -> Duration {
+    Duration::from_secs(900 + program_bytes / (4 * 1024 * 1024))
+}
+/// The bridge's own explanation, otherwise buried in JSON tool diagnostics.
+fn bridge_reason(error: &anyhow::Error) -> Option<&str> {
+    let failure = error.downcast_ref::<gb_core::ToolFailure>()?;
+    let (_, reason) = failure.result.stderr.rsplit_once("EDL bridge blocked: ")?;
+    Some(reason.trim())
+}
 /// Injectable transport: offline tests use a disk-backed implementation, never USB.
 pub trait Device {
     fn identity(&self) -> Result<Identity>;
@@ -102,9 +113,11 @@ impl Edl {
             git(&["rev-parse", "HEAD"])? == CLIENT_COMMIT,
             "EDL checkout must be pinned to {CLIENT_COMMIT}"
         );
+        let changes = git(&["status", "--porcelain"])?;
         ensure!(
-            git(&["status", "--porcelain"])?.is_empty(),
-            "EDL checkout has modifications or untracked files; use a clean trusted checkout"
+            changes.is_empty(),
+            "EDL checkout has modifications or untracked files; use a clean trusted checkout:\n{}",
+            changes.lines().take(10).collect::<Vec<_>>().join("\n")
         );
         ensure!(
             fs::symlink_metadata(&self.loader)?.file_type().is_file()
@@ -118,7 +131,10 @@ impl Edl {
             "libusb":self.libusb}),
         )
     }
-    fn call(&self, mut request: Value) -> Result<Value> {
+    fn call(&self, request: Value) -> Result<Value> {
+        self.call_for(request, 0)
+    }
+    fn call_for(&self, mut request: Value, program_bytes: u64) -> Result<Value> {
         self.validate_tools()?;
         let temp = tempfile::tempdir()?;
         let bridge = temp.path().join("edl_bridge.py");
@@ -141,9 +157,17 @@ impl Edl {
                 input.display().to_string(),
                 output.display().to_string(),
             ],
-            Duration::from_secs(900),
+            operation_timeout(program_bytes),
         )
-        .context("EDL operation failed; no automatic retry or reset is performed")?;
+        .map_err(|error| {
+            let summary = match bridge_reason(&error) {
+                Some(reason) => format!(
+                    "EDL operation failed; no automatic retry or reset is performed: {reason}"
+                ),
+                None => "EDL operation failed; no automatic retry or reset is performed".into(),
+            };
+            error.context(summary)
+        })?;
         ensure!(
             output.is_file(),
             "EDL client exited without a verified result: {} {}",
@@ -224,7 +248,7 @@ impl Device for Edl {
         r["path"] = json!(fs::canonicalize(source)?);
         r["sha256"] = json!(sha256);
         ensure!(
-            self.call(r)?["sha256"] == sha256,
+            self.call_for(r, range.bytes()?)?["sha256"] == sha256,
             "device digest differs after programming"
         );
         Ok(())
@@ -232,5 +256,41 @@ impl Device for Edl {
     fn reset(&self) -> Result<()> {
         self.call(json!({"operation":"reset"}))?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn failure(stderr: &str) -> anyhow::Error {
+        gb_core::ToolFailure {
+            result: gb_core::ToolResult {
+                program: "python3".into(),
+                args: vec![],
+                exit_code: Some(1),
+                stdout: String::new(),
+                stderr: stderr.into(),
+                stderr_filtered_lines: 0,
+                stderr_truncated: false,
+            },
+        }
+        .into()
+    }
+    #[test]
+    fn large_images_extend_the_timeout_and_none_shorten_it() {
+        assert_eq!(operation_timeout(0), Duration::from_secs(900));
+        assert_eq!(operation_timeout(4096), Duration::from_secs(900));
+        // The largest accepted release image, at a slow 4 MiB/s.
+        assert_eq!(
+            operation_timeout(16 * 1024 * 1024 * 1024),
+            Duration::from_secs(900 + 4096)
+        );
+    }
+    #[test]
+    fn bridge_explanation_is_separated_from_client_noise() {
+        let error = failure("keystone warning\nEDL bridge blocked: no pyusb\n  use --python\n");
+        assert_eq!(bridge_reason(&error), Some("no pyusb\n  use --python"));
+        assert_eq!(bridge_reason(&failure("Traceback")), None);
+        assert_eq!(bridge_reason(&anyhow::anyhow!("timed out")), None);
     }
 }

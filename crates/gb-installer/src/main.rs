@@ -22,10 +22,11 @@ struct Transport {
     /// Qualified stock xbl_s_devprg_ns.melf; never downloaded automatically.
     #[arg(long)]
     loader: PathBuf,
-    /// Python environment with the EDL client's dependencies installed.
+    /// Python 3.10+ environment with the EDL client's dependencies installed.
     #[arg(long, default_value = "python3")]
     python: PathBuf,
-    /// Optional full path to a libusb-1.0 DLL/shared library.
+    /// Full path to a libusb-1.0 library matching Python's architecture. By default
+    /// macOS tries both Homebrew prefixes, then the system library search.
     #[arg(long)]
     libusb: Option<PathBuf>,
 }
@@ -114,6 +115,7 @@ enum Command {
         loader: Option<PathBuf>,
         #[arg(long, default_value = "python3")]
         python: PathBuf,
+        /// Same libusb-1.0 option as used for prepare.
         #[arg(long)]
         libusb: Option<PathBuf>,
     },

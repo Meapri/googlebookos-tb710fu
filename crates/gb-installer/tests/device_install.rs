@@ -289,8 +289,7 @@ fn le64(b: &mut [u8], p: usize, v: u64) {
     b[p..p + 8].copy_from_slice(&v.to_le_bytes())
 }
 fn gpt_entries() -> Vec<u8> {
-    let mut t = vec![0; 128 * 128];
-    for (i, (name, start, n)) in [
+    gpt_table(&[
         ("super", 128, 256),
         ("boot_a", 512, 32),
         ("boot_b", 544, 32),
@@ -299,10 +298,11 @@ fn gpt_entries() -> Vec<u8> {
         ("vbmeta_system_a", 640, 1),
         ("vbmeta_a", 641, 1),
         ("userdata", 700, 32),
-    ]
-    .iter()
-    .enumerate()
-    {
+    ])
+}
+fn gpt_table(partitions: &[(&str, u64, u64)]) -> Vec<u8> {
+    let mut t = vec![0; 128 * 128];
+    for (i, (name, start, n)) in partitions.iter().enumerate() {
         let e = &mut t[i * 128..(i + 1) * 128];
         e[0] = 1;
         e[16] = i as u8 + 1;
@@ -318,16 +318,19 @@ fn gpt_entries() -> Vec<u8> {
     t
 }
 fn gpt_header(backup: bool, table: &[u8]) -> Vec<u8> {
+    gpt_header_for(backup, table, 1024)
+}
+fn gpt_header_for(backup: bool, table: &[u8], sectors: u64) -> Vec<u8> {
     let mut h = vec![0; 4096];
     h[..8].copy_from_slice(b"EFI PART");
     le32(&mut h, 8, 0x10000);
     le32(&mut h, 12, 92);
-    le64(&mut h, 24, if backup { 1023 } else { 1 });
-    le64(&mut h, 32, if backup { 1 } else { 1023 });
+    le64(&mut h, 24, if backup { sectors - 1 } else { 1 });
+    le64(&mut h, 32, if backup { 1 } else { sectors - 1 });
     le64(&mut h, 40, 6);
-    le64(&mut h, 48, 1018);
+    le64(&mut h, 48, sectors - 6);
     h[56] = 1;
-    le64(&mut h, 72, if backup { 1019 } else { 2 });
+    le64(&mut h, 72, if backup { sectors - 5 } else { 2 });
     le32(&mut h, 80, 128);
     le32(&mut h, 84, 128);
     le32(&mut h, 88, crc32fast::hash(table));
@@ -524,6 +527,12 @@ fn changed_layout_and_failed_device_digest_stop_before_further_writes() {
     assert!(gb_installer::flash(&f.work, &f.edl, |_| Ok(true)).is_err());
     assert!(!f.work.join("flash-journal.json").exists());
     fs::write(f.root.join("lun.img"), disk).unwrap();
+    let loader = fs::read(f.root.join("loader.melf")).unwrap();
+    fs::write(f.root.join("loader.melf"), b"another programmer").unwrap();
+    let error = gb_installer::flash(&f.work, &f.edl, |_| Ok(true)).unwrap_err();
+    assert!(error.to_string().contains("loader_sha256"), "{error:#}");
+    assert!(!f.work.join("flash-journal.json").exists());
+    fs::write(f.root.join("loader.melf"), loader).unwrap();
     fs::write(f.root.join("bad-digest"), b"").unwrap();
     assert!(gb_installer::flash(&f.work, &f.edl, |_| Ok(true)).is_err());
     let writes: Vec<_> = f
@@ -580,6 +589,118 @@ fn gpt_lp_mapping_checks_primary_backup_active_slot_and_image_sizes() {
     }
 }
 
+/// Read-only UFS of any capacity. Only GPT and LP metadata exist; reading
+/// anything else fails, so no fixed address can go unnoticed.
+struct Capacity {
+    luns: u32,
+    chunks: Vec<(u32, u64, Vec<u8>)>,
+}
+impl Capacity {
+    fn new(luns: u32, sectors: u64, super_start: u64, boot_start: u64) -> Self {
+        let mut chunks = Vec::new();
+        for lun in 0..luns {
+            let filler = format!("lun{lun}_data");
+            let (size, table) = match lun {
+                0 => (
+                    sectors,
+                    gpt_table(&[
+                        ("super", super_start, 256),
+                        ("userdata", super_start + 256, sectors - super_start - 262),
+                    ]),
+                ),
+                4 => (
+                    65536,
+                    gpt_table(&[
+                        ("boot_a", boot_start, 32),
+                        ("boot_b", boot_start + 32, 32),
+                        ("init_boot_a", boot_start + 64, 32),
+                        ("vendor_boot_a", boot_start + 96, 32),
+                        ("vbmeta_system_a", boot_start + 128, 1),
+                        ("vbmeta_a", boot_start + 129, 1),
+                    ]),
+                ),
+                _ => (2048, gpt_table(&[(filler.as_str(), 6, 1)])),
+            };
+            let mut primary = vec![0; 4096];
+            primary.extend(gpt_header_for(false, &table, size));
+            chunks.push((lun, 0, primary));
+            chunks.push((lun, 2, table.clone()));
+            chunks.push((lun, size - 1, gpt_header_for(true, &table, size)));
+            chunks.push((lun, size - 5, table));
+        }
+        chunks.push((0, super_start, lp_prefix()));
+        Self { luns, chunks }
+    }
+}
+impl Device for Capacity {
+    fn tools(&self) -> anyhow::Result<serde_json::Value> {
+        anyhow::bail!("unused")
+    }
+    fn identity(&self) -> anyhow::Result<Identity> {
+        Ok(Identity {
+            serial: "TESTUFS".into(),
+            sector_bytes: 4096,
+            luns: self.luns,
+            memory: "ufs".into(),
+            product: "fixture".into(),
+        })
+    }
+    fn read(&self, r: &Range, out: &Path) -> anyhow::Result<()> {
+        let wanted = r.bytes()? as usize;
+        for (lun, start, bytes) in &self.chunks {
+            if *lun == r.lun && *start == r.start_sector && wanted <= bytes.len() {
+                fs::write(out, &bytes[..wanted])?;
+                return Ok(());
+            }
+        }
+        anyhow::bail!("unexpected read {r:?}")
+    }
+    fn digest(&self, _: &Range) -> anyhow::Result<String> {
+        anyhow::bail!("unused")
+    }
+    fn program(&self, _: &Range, _: &Path, _: &str) -> anyhow::Result<()> {
+        anyhow::bail!("unexpected write")
+    }
+    fn reset(&self) -> anyhow::Result<()> {
+        anyhow::bail!("unexpected reset")
+    }
+}
+#[test]
+fn storage_capacity_and_partition_addresses_come_only_from_the_device() {
+    // Synthetic 128 GB, 256 GB, 512 GB and 1 TB layouts, not device measurements.
+    for (luns, gigabytes, super_start, boot_start) in [
+        (6, 128_u64, 128_u64, 512_u64),
+        (6, 256, 9000, 700),
+        (8, 512, 123_456, 40_000),
+        (8, 1000, 200_000_000, 6),
+    ] {
+        let d = Capacity::new(
+            luns,
+            gigabytes * 1_000_000_000 / 4096,
+            super_start,
+            boot_start,
+        );
+        let out = tempfile::tempdir().unwrap();
+        let l = gb_installer::layout::capture(&d, out.path()).unwrap();
+        // Four GPT readbacks per LUN and two LP readbacks fit the plan's guard limit.
+        assert_eq!(l.guards.len(), 4 * luns as usize + 2);
+        for (i, name) in ["system", "product", "system_ext", "vendor"]
+            .iter()
+            .enumerate()
+        {
+            let expected = Range {
+                lun: 0,
+                start_sector: super_start + 8 + 32 * i as u64,
+                sectors: 32,
+            };
+            assert_eq!(l.partitions[*name], expected, "{gigabytes} GB {name}");
+        }
+        for (name, offset) in [("boot", 0), ("vendor_boot", 96), ("vbmeta", 129)] {
+            assert_eq!(l.partitions[name].lun, 4);
+            assert_eq!(l.partitions[name].start_sector, boot_start + offset);
+        }
+    }
+}
 #[test]
 fn virtual_ab_header_is_supported_but_active_overlays_are_blocked() {
     let t = tempfile::tempdir().unwrap();
