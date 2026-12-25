@@ -1,0 +1,269 @@
+--- a/drivers/virt/gunyah/gb-ram-pool.c
++++ b/drivers/virt/gunyah/gb-ram-pool.c
+@@ -21,6 +21,7 @@
+ #include <linux/slab.h>
+ #include <linux/swap.h>
+ #include <linux/vmalloc.h>
++#include <linux/wait.h>
+ #include <linux/workqueue.h>
+ #include <trace/events/sched.h>
+ #include <trace/hooks/mm.h>
+@@ -41,6 +42,7 @@
+ static unsigned int gb_pool_mib;
+ static bool gb_ready;
+ static DEFINE_MUTEX(gb_bind_lock);
++static DECLARE_WAIT_QUEUE_HEAD(gb_drain_wait);
+ static struct gh_vm *gb_bound_vm;
+ static pid_t gb_bound_tgid;
+ static u64 gb_bound_bytes;
+@@ -108,6 +110,16 @@
+ static void gb_release_fn(struct work_struct *work)
+ {
+ 	int pending;
++
++	/* Serialize scans with bind's collection pass. In particular, do not
++	 * expire a dead owner's supply while reset/RM reclaim is still running.
++	 * The final unbind always arms another pass.
++	 */
++	mutex_lock(&gb_bind_lock);
++	if (gb_bound_vm) {
++		mutex_unlock(&gb_bind_lock);
++		return;
++	}
+ 	pending = gh_pool_served_to_released();
+ 	/* Order9 frees may wait in per-CPU lists before reaching the typed
+ 	 * return callback. Drain through the real kernel API, in process context.
+@@ -119,6 +131,8 @@
+ 		gh_pool_avail(), gh_pool_served(), gh_pool_released());
+ 	if (atomic_dec_if_positive(&gb_release_rounds) > 0 || pending)
+ 		mod_delayed_work(system_wq, &gb_release_work, HZ);
++	mutex_unlock(&gb_bind_lock);
++	wake_up_all(&gb_drain_wait);
+ }
+ 
+ static void gb_process_exit(void *unused, struct task_struct *task)
+@@ -141,7 +155,8 @@
+ 		return;
+ 	gh_pool_owner_mark_dead(tgid);
+ 	atomic_set(&gb_release_rounds, GH_RELEASE_ROUNDS);
+-	mod_delayed_work(system_wq, &gb_release_work, HZ);
++	/* Do not postpone an immediate pass already queued by unbind. */
++	mod_delayed_work(system_wq, &gb_release_work, 0);
+ }
+ 
+ struct page *gb_gunyah_pool_take(gfp_t gfp, int nid, nodemask_t *mask)
+@@ -168,6 +183,42 @@
+ 	return page;
+ }
+ 
++/* This is a hint only. A binding covers the entire window-pin lifetime,
++ * including reset and the interval before population uses the first page.
++ * An unbound, short pool can recover only pages it still holds. A short
++ * boot-time fill must not turn into a teardown timeout.
++ */
++static int gb_pool_admission(u64 bytes)
++{
++	struct gh_pool_stats stats;
++	int need = bytes >> 21;
++
++	if (READ_ONCE(gb_bound_vm))
++		return -EBUSY;
++	gh_pool_stats_snapshot(&stats);
++	if (stats.avail >= need)
++		return 0;
++	if (stats.avail + stats.served + stats.released + stats.verify < need)
++		return -ENOSPC;
++	return -EBUSY;
++}
++
++int gb_gunyah_pool_wait(u64 bytes, long timeout)
++{
++	long left;
++
++	if (!READ_ONCE(gb_ready))
++		return -EOPNOTSUPP;
++	if (!timeout)
++		return gb_pool_admission(bytes);
++
++	left = wait_event_interruptible_timeout(gb_drain_wait,
++			gb_pool_admission(bytes) != -EBUSY, timeout);
++	if (left < 0)
++		return -EINTR;
++	return left ? 0 : -EBUSY;
++}
++
+ int gb_gunyah_pool_control(struct gh_vm *vm, u64 bytes, bool query,
+ 			  u32 *avail, u32 *served, u32 *held)
+ {
+@@ -183,6 +234,10 @@
+ 		drain_all_pages(NULL);
+ 		gh_pool_owner_sweep();
+ 	}
++	/* A native return can race the shortage check. Use the same
++	 * snapshot for the decision and the caller's retry classification.
++	 */
++	gh_pool_stats_snapshot(&stats);
+ 	if (query) {
+ 		if (gb_bound_vm != vm)
+ 			ret = -ENOENT;
+@@ -190,7 +245,7 @@
+ 			ret = -EINVAL;
+ 	} else if (gb_bound_vm) {
+ 		ret = gb_bound_vm == vm ? -EALREADY : -EBUSY;
+-	} else if (gh_pool_avail() < (bytes >> 21)) {
++	} else if (stats.avail < (bytes >> 21)) {
+ 		ret = -ENOSPC;
+ 	} else {
+ 		gh_pool_owner_sweep();
+@@ -198,12 +253,11 @@
+ 		if (!gh_pool_owner_maybe(current->mm)) {
+ 			ret = -ENOSPC;
+ 		} else {
+-			gb_bound_vm = vm;
++			WRITE_ONCE(gb_bound_vm, vm);
+ 			gb_bound_bytes = bytes;
+ 			gb_bound_tgid = task_tgid_nr(current);
+ 		}
+ 	}
+-	gh_pool_stats_snapshot(&stats);
+ 	*avail = stats.avail;
+ 	*served = stats.served;
+ 	*held = stats.avail + stats.served + stats.released + stats.verify;
+@@ -220,10 +274,15 @@
+ 		gh_pool_owner_vm_dec(vm->mm, gb_bound_tgid);
+ 		if (gh_mm_users(vm->mm) == 0)
+ 			gh_pool_owner_mark_dead(gb_bound_tgid);
+-		gb_bound_vm = NULL;
++		/* gh_vm_free has already released the VM-owned window. Native
++		 * free hooks alone may return pages to AVAIL. Kick collection
++		 * now instead of leaving the first pass a second away.
++		 */
++		WRITE_ONCE(gb_bound_vm, NULL);
+ 		gb_bound_bytes = 0;
+ 		atomic_set(&gb_release_rounds, GH_RELEASE_ROUNDS);
+-		mod_delayed_work(system_wq, &gb_release_work, HZ);
++		mod_delayed_work(system_wq, &gb_release_work, 0);
++		wake_up_all(&gb_drain_wait);
+ 	}
+ 	mutex_unlock(&gb_bind_lock);
+ }
+--- a/drivers/virt/gunyah/gb-runtime-share.c
++++ b/drivers/virt/gunyah/gb-runtime-share.c
+@@ -8,6 +8,7 @@
+ #include <linux/compat.h>
+ #include <linux/fs.h>
+ #include <linux/gunyah_rsc_mgr.h>
++#include <linux/jiffies.h>
+ #include <linux/mm.h>
+ #include <linux/module.h>
+ #include <linux/overflow.h>
+@@ -281,6 +282,11 @@
+ 	return ret;
+ }
+ 
++/* Covers a release starting between userspace preflight and bind.
++ * Never retry a pin, a successful bind, or an RM/SCM transaction.
++ */
++#define GB_BIND_WAIT_MS 2000
++
+ static long gb_share_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+ {
+ 	void __user *user = (void __user *)arg;
+@@ -292,6 +298,11 @@
+ 	struct gh_vm *vm;
+ 	struct file *vm_file;
+ 	int fd, ret;
++	unsigned long deadline;
++	bool retry_bind;
++
++	if (cmd == GHSM_CHECK_RAM_POOL)
++		return arg ? -EINVAL : gb_gunyah_pool_wait(GHSM_POOL_WINDOW_2048, 0);
+ 
+ 	if (cmd == GHSM_SHARE_BLOB) {
+ 		if (copy_from_user(&b, user, sizeof(b)))
+@@ -335,6 +346,9 @@
+ 		goto put;
+ 	}
+ 	vm = vm_file->private_data;
++	deadline = jiffies + msecs_to_jiffies(GB_BIND_WAIT_MS);
++retry:
++	retry_bind = false;
+ 	if (vm->mm != current->mm) {
+ 		ret = -EPERM;
+ 		goto put;
+@@ -344,9 +358,16 @@
+ 		goto put;
+ 	down_read(&vm->status_lock);
+ 	if (cmd == GHSM_BIND_RAM_POOL) {
+-		ret = vm->vm_status == GH_RM_VM_STATUS_NO_STATE ?
+-			gb_gunyah_pool_control(vm, pool.memory_size, pool.flags == 1,
+-				&pool.available_2m, &pool.served_2m, &pool.held_2m) : -EBUSY;
++		ret = -EBUSY;
++		if (vm->vm_status == GH_RM_VM_STATUS_NO_STATE) {
++			u32 need = pool.memory_size >> 21;
++
++			ret = gb_gunyah_pool_control(vm, pool.memory_size, pool.flags == 1,
++				&pool.available_2m, &pool.served_2m, &pool.held_2m);
++			retry_bind = !pool.flags && pool.memory_size >= GHSM_POOL_WINDOW_2048 &&
++				(ret == -EBUSY || (ret == -ENOSPC &&
++				 pool.available_2m < need && pool.held_2m >= need));
++		}
+ 		if (!ret && copy_to_user(user, &pool, sizeof(pool)))
+ 			ret = -EFAULT;
+ 	} else if (cmd == GHSM_PIN_RAM_WINDOW) {
+@@ -364,6 +385,23 @@
+ 		ret = -EFAULT;
+ 	up_read(&vm->status_lock);
+ 	mutex_unlock(&gb_share_lock);
++	if (retry_bind) {
++		unsigned long now = jiffies;
++		int wait_ret;
++
++		/* The old VM needs gb_share_lock to release its window. Keep
++		 * only the new VM's file reference across this interruptible
++		 * wait. A wakeup is never a reservation: recheck everything
++		 * against the original deadline, including after a lost race.
++		 */
++		if (time_before(now, deadline)) {
++			wait_ret = gb_gunyah_pool_wait(pool.memory_size, deadline - now);
++			if (!wait_ret && time_before(jiffies, deadline))
++				goto retry;
++			if (wait_ret && wait_ret != -EBUSY)
++				ret = wait_ret;
++		}
++	}
+ put:
+ 	fput(vm_file);
+ 	return ret;
+--- a/drivers/virt/gunyah/gb-runtime-share.h
++++ b/drivers/virt/gunyah/gb-runtime-share.h
+@@ -59,6 +59,11 @@
+ struct gh_vm;
+ void gb_runtime_window_release(struct gh_vm *vm);
+ 
++/* Read-only, no arguments. Baseline Terminal admission: 0 if clear,
++ * -EBUSY if bound or returning pages, -ENOSPC if permanently short.
++ */
++#define GHSM_CHECK_RAM_POOL _IO(0x47, 0x1a)
++
+ #define GHSM_SHARE_BLOB _IOWR(0x47, 0x14, struct ghsm_share_blob)
+ #define GHSM_UNSHARE_BLOB _IOW(0x47, 0x15, struct ghsm_unshare_blob)
+ 
+--- a/include/linux/gb-gunyah-pool.h
++++ b/include/linux/gb-gunyah-pool.h
+@@ -11,6 +11,15 @@
+ 
+ struct page;
+ struct gh_vm;
++
++/* Zero timeout is a read-only, non-blocking probe, without a VM fd. */
++#if IS_BUILTIN(CONFIG_GUNYAH)
++int gb_gunyah_pool_wait(u64 bytes, long timeout);
++#else
++static inline int gb_gunyah_pool_wait(u64 bytes, long timeout)
++{ return -EOPNOTSUPP; }
++#endif
++
+ #if IS_BUILTIN(CONFIG_GUNYAH)
+ DECLARE_STATIC_KEY_FALSE(gb_gunyah_pool_key);
+ struct page *gb_gunyah_pool_take(gfp_t gfp, int preferred_nid,

@@ -35,6 +35,16 @@ pub struct PoolInfo {
 }
 const _: () = assert!(std::mem::size_of::<PoolInfo>() == 32);
 
+impl PoolInfo {
+    pub(super) fn valid(self) -> bool {
+        self.flags == 0
+            && self.reserved == 0
+            && WINDOWS.contains(&self.max_window)
+            && self.available_2m <= self.held_2m
+            && self.held_2m <= self.capacity_2m
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Decision {
     pub four_gib: bool,
@@ -81,12 +91,7 @@ pub fn decide(host_kib: Option<u64>, pool: impl FnOnce() -> io::Result<PoolInfo>
     let Ok(info) = pool() else {
         return keep_base("pool_unreported");
     };
-    if info.flags != 0
-        || info.reserved != 0
-        || !WINDOWS.contains(&info.max_window)
-        || info.available_2m > info.held_2m
-        || info.held_2m > info.capacity_2m
-    {
+    if !info.valid() {
         return keep_base("pool_report_invalid");
     }
     if info.capacity_2m < LARGE_POOL_2M || info.max_window != LARGE_WINDOW {
@@ -111,9 +116,7 @@ fn read_meminfo() -> Option<String> {
     (text.len() as u64 <= MAX_MEMINFO_BYTES).then_some(text)
 }
 
-fn query_pool() -> io::Result<PoolInfo> {
-    // Close-on-exec: the VMM opens its own descriptor and inherits none of this.
-    let node = File::open("/dev/gunyah_share")?;
+pub(super) fn query_pool(node: &File) -> io::Result<PoolInfo> {
     let mut info = PoolInfo::default();
     // SAFETY: info is the exact 32-byte in/out record; node is an owned live fd.
     let result = unsafe { libc::ioctl(node.as_raw_fd(), QUERY_RAM_POOL as _, &mut info) };
@@ -125,10 +128,9 @@ fn query_pool() -> io::Result<PoolInfo> {
 }
 
 pub fn probe() -> Decision {
-    decide(
-        read_meminfo().as_deref().and_then(mem_total_kib),
-        query_pool,
-    )
+    decide(read_meminfo().as_deref().and_then(mem_total_kib), || {
+        query_pool(&File::open("/dev/gunyah_share")?)
+    })
 }
 
 #[cfg(test)]

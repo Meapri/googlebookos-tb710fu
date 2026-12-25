@@ -1,5 +1,8 @@
-//! Optional immutable diagnostic, executed before the selected original VMM.
+//! Original Terminal preflight, including the optional immutable diagnostic.
 //! No VM argv/environment/FD contents are passed to the owned child.
+#[path = "terminal_teardown.rs"]
+mod terminal_teardown;
+
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
@@ -278,9 +281,22 @@ fn summary(capture: &Capture, uid: u32, own_domain: &str) -> Option<String> {
     }
 }
 
-/// Off in normal builds. A diagnostic build explicitly pins its owned helper.
-/// Failure produces bounded metadata and never prevents the original VMM exec.
+/// The hash-pinned runtime adapter calls this hook only for a validated
+/// crosvm_debian launch. Check admission even when diagnostics are disabled,
+/// and after any slow diagnostic so its result cannot stale the slot check.
 pub fn run(base: &Path) -> String {
+    let diagnostic = image_probe(base);
+    if let Err(reason) = terminal_teardown::before_exec(crate::android_metadata_log::emit) {
+        crate::android_metadata_log::emit(&format!("gb-runtime-adapter: {reason}"));
+        // Match the adapter's pre-exec refusal code. Its preflight hook
+        // returns diagnostic text only and cannot propagate an error.
+        std::process::exit(125);
+    }
+    diagnostic
+}
+
+/// Off in normal builds. Diagnostic failures alone never prevent VM exec.
+fn image_probe(base: &Path) -> String {
     let Some(pin) = option_env!("GB_HOST_IMAGE_PREFLIGHT_SHA256") else {
         return "image_probe outcome=disabled".into();
     };
@@ -382,7 +398,7 @@ mod tests {
     fn diagnostic_is_off_without_an_explicit_build_pin() {
         if option_env!("GB_HOST_IMAGE_PREFLIGHT_SHA256").is_none() {
             assert_eq!(
-                run(Path::new("/does-not-exist")),
+                image_probe(Path::new("/does-not-exist")),
                 "image_probe outcome=disabled"
             );
         }
