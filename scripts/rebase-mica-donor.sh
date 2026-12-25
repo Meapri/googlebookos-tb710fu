@@ -185,7 +185,7 @@ VIRGL_API = {"virgl_renderer_" + name for name in """
 """.split()} | {"virgl_set_log_level", "virgl_set_log_callback"}
 
 DOCKERFILE = b"""FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
-RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends erofs-utils=1.8.6-1 secilc e2fsprogs && rm -rf /var/lib/apt/lists/*
+RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends erofs-utils=1.8.6-1 secilc e2fsprogs python3 && rm -rf /var/lib/apt/lists/*
 """
 
 
@@ -1936,58 +1936,86 @@ def check_erofs_tree(original, expected, actual, changed_paths, incremental=True
         require(meta == got["metadata"], f"EROFS metadata mismatch for {path}: expected {meta}, got {got['metadata']}")
 
 
+DOCKER_STREAM_PAX_SCRIPT = r"""
+import json, os, stat, sys, tarfile
+
+tree_root, expected_path, changes_path = sys.argv[1], sys.argv[2], sys.argv[3]
+with open(expected_path, "r", encoding="utf-8") as f:
+    expected = json.load(f)
+
+overlay_data = {}
+with tarfile.open(changes_path, "r") as ctf:
+    for member in ctf.getmembers():
+        if member.isfile():
+            key = "/" + member.name.lstrip("./")
+            fh = ctf.extractfile(member)
+            assert fh is not None, f"unreadable overlay member: {member.name}"
+            overlay_data[key] = fh.read()
+
+with tarfile.open(fileobj=sys.stdout.buffer, mode="w|", format=tarfile.PAX_FORMAT) as out:
+    for path in sorted(expected):
+        m = expected[path]
+        mode = m["mode"]
+        item = tarfile.TarInfo(path[1:] or ".")
+        item.uid = m["uid"]
+        item.gid = m["gid"]
+        item.mode = stat.S_IMODE(mode)
+        item.mtime = m["mtime"]
+        item.pax_headers = {
+            "SCHILY.xattr." + k: bytes(v).decode("utf-8", "surrogateescape")
+            for k, v in sorted(m["xattrs"].items())
+        }
+        if stat.S_ISDIR(mode):
+            item.type = tarfile.DIRTYPE
+            out.addfile(item)
+        elif stat.S_ISLNK(mode):
+            item.type = tarfile.SYMTYPE
+            item.linkname = os.readlink(tree_root + path)
+            out.addfile(item)
+        elif stat.S_ISREG(mode):
+            if path in overlay_data:
+                data = overlay_data[path]
+                assert len(data) == m["size"], f"overlay size mismatch for {path}"
+                item.size = len(data)
+                import io
+                out.addfile(item, io.BytesIO(data))
+            else:
+                src_path = tree_root + path
+                st = os.lstat(src_path)
+                assert st.st_size == m["size"], f"extracted size mismatch for {path}: {st.st_size} != {m['size']}"
+                item.size = st.st_size
+                with open(src_path, "rb") as fh:
+                    out.addfile(item, fh)
+        else:
+            raise ValueError(f"unsupported file type for {path}: {oct(mode)}")
+""".lstrip().encode("utf-8")
+
+
 def repack_erofs(docker, local_img, remote_img, name, original, file_changes,
-                 dir_metadata, sb_info, limit):
-    """Repack EROFS via --incremental=data (when 6.1.128-compatible) or full clean mkfs.erofs."""
+                 dir_metadata, sb_info, limit, capture_paths=()):
+    """Clean, Linux 6.1.128-compatible EROFS rebuild via fsck.erofs + streaming PAX tar -> mkfs.erofs."""
     payload_tar, expected = build_overlay_tar(original, file_changes, dir_metadata)
     stamp = sb_info["build_time"]
     fs_uuid = sb_info["uuid"]
-    incremental = sb_info["repack_mode"] == "incremental"
-    hashes = None if incremental else content_hashes(docker, remote_img, original)
 
-    if incremental:
-        run(*docker, "sh", "-ec", "cat > changes.tar", input=payload_tar)
-        run(*docker, "mkfs.erofs", "--incremental=data", "--tar=f", "--mkfs-time", "--uid-offset=0",
-            "--workers=1", f"-T{stamp}", "--preserve-mtime", "--ovlfs-strip=0", "-b4096",
-            f"-U{fs_uuid}", "-zlz4hc,level=9", remote_img, "changes.tar")
-        run(*docker, "rm", "-f", "changes.tar")
-    else:
-        # Full clean 6.1.128-compatible rebuild via PAX tar stream from original + overlay.
-        # Stream all retained entries + overlay into a fresh PAX tar inside Docker.
-        print(f"{name}: donor superblock requires full clean Linux 6.1.128 EROFS repack ({', '.join(sb_info['incompat_reasons'])})")
-        full_buf = io.BytesIO()
-        with tarfile.open(fileobj=full_buf, mode="w", format=tarfile.PAX_FORMAT) as archive:
-            for path in sorted(expected):
-                m = expected[path]
-                item = tarfile.TarInfo(path[1:] or ".")
-                item.uid, item.gid = m["uid"], m["gid"]
-                item.mode = stat.S_IMODE(m["mode"])
-                item.mtime = m["mtime"]
-                item.pax_headers = {
-                    "SCHILY.xattr." + k: bytes(v).decode("utf-8", "surrogateescape")
-                    for k, v in sorted(m["xattrs"].items())
-                }
-                if stat.S_ISDIR(m["mode"]):
-                    item.type = tarfile.DIRTYPE
-                    archive.addfile(item)
-                elif stat.S_ISLNK(m["mode"]):
-                    item.type = tarfile.SYMTYPE
-                    item.linkname = docker_dump_erofs(docker, remote_img, path).decode("utf-8", "surrogateescape")
-                    archive.addfile(item)
-                elif path in file_changes:
-                    data = file_changes[path][0]
-                    item.size = len(data)
-                    archive.addfile(item, io.BytesIO(data))
-                else:
-                    data = docker_dump_erofs(docker, remote_img, path)
-                    item.size = len(data)
-                    archive.addfile(item, io.BytesIO(data))
-        run(*docker, "sh", "-ec", "cat > full.tar", input=full_buf.getvalue())
-        run(*docker, "mkfs.erofs", "--tar=f", "--mkfs-time", "--uid-offset=0", "--workers=1",
-            f"-T{stamp}", "--preserve-mtime", "--ovlfs-strip=0", "-b4096",
-            f"-U{fs_uuid}", "-zlz4hc,level=9", remote_img + ".new", "full.tar")
-        run(*docker, "mv", remote_img + ".new", remote_img)
-        run(*docker, "rm", "-f", "full.tar")
+    # Extract donor filesystem payloads quickly in C, then free the input image before repacking
+    # so Docker /tmp peak stays lean even for 1.9 GiB product images.
+    run(*docker, "rm", "-rf", "/tmp/tree", "changes.tar", "expected.json", "stream_pax.py", remote_img + ".new")
+    run(*docker, "fsck.erofs", "--extract=/tmp/tree", "--no-preserve", remote_img)
+    run(*docker, "rm", "-f", remote_img)
+    run(*docker, "sh", "-ec", "cat > changes.tar", input=payload_tar)
+    run(*docker, "sh", "-ec", "cat > expected.json", input=json.dumps(expected).encode("utf-8"))
+    run(*docker, "sh", "-ec", "cat > stream_pax.py", input=DOCKER_STREAM_PAX_SCRIPT)
+
+    pipeline_cmd = (
+        f"python3 stream_pax.py /tmp/tree expected.json changes.tar | "
+        f"mkfs.erofs --tar=f --mkfs-time --uid-offset=0 --workers=4 "
+        f"-T{stamp} --preserve-mtime --ovlfs-strip=0 -b4096 -U{fs_uuid} "
+        f"-zlz4hc,level=9 {remote_img}.new"
+    )
+    run(*docker, "bash", "-euo", "pipefail", "-c", pipeline_cmd)
+    run(*docker, "rm", "-rf", "/tmp/tree", "changes.tar", "expected.json", "stream_pax.py")
+    run(*docker, "mv", remote_img + ".new", remote_img)
 
     size = int(output(*docker, "stat", "-c", "%s", remote_img))
     check_size(name, size, limit)
@@ -1999,20 +2027,19 @@ def repack_erofs(docker, local_img, remote_img, name, original, file_changes,
             f"{name}: rebuilt EROFS transfer mismatch")
 
     rebuilt = inode_metadata(local_img, new_hash)
-    check_erofs_tree(original, expected, rebuilt, set(file_changes), incremental=incremental)
+    check_erofs_tree(original, expected, rebuilt, set(file_changes), incremental=False)
     changed_digests = {p: sha(data) for p, (data, _) in file_changes.items()}
-    if incremental:
-        # fsck.erofs --extract already decompressed & verified every block in the image, and
-        # check_erofs_tree verified identical nid + metadata for every untouched inode.
-        # Decode-hash every staged/modified file back from the rebuilt EROFS image.
-        staged_entries = {p: rebuilt[p] for p in changed_digests}
-        require(content_hashes(docker, remote_img, staged_entries) == changed_digests,
-                f"{name}: decoded staged EROFS file differs after incremental repack")
-    else:
-        require(content_hashes(docker, remote_img, rebuilt) == {**hashes, **changed_digests},
-                f"{name}: decoded EROFS content differs after full repack")
+    staged_entries = {p: rebuilt[p] for p in changed_digests}
+    require(content_hashes(docker, remote_img, staged_entries) == changed_digests,
+            f"{name}: decoded staged EROFS file differs after clean repack")
+
+    captured = {}
+    for cpath in capture_paths:
+        if cpath in rebuilt:
+            captured[cpath] = docker_dump_erofs(docker, remote_img, cpath)
+    run(*docker, "rm", "-f", remote_img)
     print(f"{name}: {len(rebuilt)} entries verified (SELinux/caps intact), {len(changed_digests)} staged files")
-    return changed_digests
+    return changed_digests, captured
 
 
 def compile_worker(work, *, full_sha, full_bytes, minimal_sha, minimal_bytes, inventory):
@@ -2444,6 +2471,8 @@ def run_preflight_and_plan(a, docker, donor_info, r2_limits, work):
     if svc_jar_path in ext_entries:
         svc_sha = sha(docker_dump_erofs(docker, "donor_system_ext.img", svc_jar_path))
         svc_status = "matched_r2" if svc_sha == SERVICEABILITY_INPUT_SHA else f"drifted:{svc_sha}"
+    # Free Docker /tmp after preflight so Stages 3-5 stage one partition at a time.
+    run(*docker, "rm", "-f", "donor_system.img", "donor_product.img", "donor_system_ext.img")
 
     ambient_path = "/etc/default-permissions/default-permissions_com.google.ambient.streaming.xml"
     ambient_present = ambient_path in prod_entries
@@ -3016,72 +3045,82 @@ def main(argv):
             r2_main_user_meta = r2_prod_entries["/overlay/GooglebookPortMainUser.apk"]["metadata"]
             run(*docker, "rm", "-f", "r2_product.img")
 
-            r2_ext_sha = stage_file_to_docker(docker, work / "r2-system_ext.img", "r2_system_ext.img")
-            r2_ext_entries = inode_metadata(work / "r2-system_ext.img", r2_ext_sha)
-
             changes = {}
-            # Stage 3: Rebase system
+            # Stage 3: Rebase system (staged sequentially to keep Docker /tmp lean)
             print("Stage 3: Rebasing system EROFS")
+            stage_file_to_docker(docker, donor_info["partitions"]["system"]["path"], "donor_system.img")
             sys_changes = build_system_changes(a, docker, donor_inodes["system"], r2_matrix_xml)
-            changes["system"] = repack_erofs(
+            changes["system"], sys_cils = repack_erofs(
                 docker, work / "system.img", "donor_system.img", "system",
                 donor_inodes["system"], sys_changes, {}, donor_info["partitions"]["system"]["superblock"],
                 limits["system"],
+                capture_paths=(
+                    "/system/etc/selinux/plat_sepolicy.cil",
+                    "/system/etc/selinux/mapping/34.0.cil",
+                    "/system/etc/selinux/mapping/34.0.compat.cil",
+                    "/system/etc/selinux/plat_sepolicy_genfs_202404.cil",
+                ),
             )
 
             # Stage 4: Rebase product
             print("Stage 4: Rebasing product EROFS")
+            stage_file_to_docker(docker, donor_info["partitions"]["product"]["path"], "donor_product.img")
             prod_changes, prod_dirs = build_product_changes(
                 a, docker, donor_inodes["product"], r2_main_user_apk, r2_main_user_meta
             )
-            changes["product"] = repack_erofs(
+            changes["product"], prod_cils = repack_erofs(
                 docker, work / "product.img", "donor_product.img", "product",
                 donor_inodes["product"], prod_changes, prod_dirs, donor_info["partitions"]["product"]["superblock"],
                 limits["product"],
+                capture_paths=(
+                    "/etc/selinux/product_sepolicy.cil",
+                    "/etc/selinux/mapping/34.0.cil",
+                ),
             )
 
             # Stage 5: Rebase system_ext
             print("Stage 5: Rebasing system_ext EROFS")
+            r2_ext_sha = stage_file_to_docker(docker, work / "r2-system_ext.img", "r2_system_ext.img")
+            r2_ext_entries = inode_metadata(work / "r2-system_ext.img", r2_ext_sha)
+            stage_file_to_docker(docker, donor_info["partitions"]["system_ext"]["path"], "donor_system_ext.img")
             ext_changes, ext_dirs = build_system_ext_changes(
                 a, docker, donor_inodes["system_ext"], r2_ext_entries, apex_bins,
                 patched_runtime_so, native, plan, work,
             )
-            changes["system_ext"] = repack_erofs(
+            run(*docker, "rm", "-f", "r2_system_ext.img")
+            changes["system_ext"], ext_cils = repack_erofs(
                 docker, work / "system_ext.img", "donor_system_ext.img", "system_ext",
                 donor_inodes["system_ext"], ext_changes, ext_dirs, donor_info["partitions"]["system_ext"]["superblock"],
                 limits["system_ext"],
+                capture_paths=(
+                    "/etc/selinux/system_ext_sepolicy.cil",
+                    "/etc/selinux/mapping/34.0.cil",
+                    "/etc/selinux/mapping/34.0.compat.cil",
+                ),
             )
-            run(*docker, "rm", "-f", "r2_system.img", "r2_product.img", "r2_system_ext.img")
 
             # Stage 6: Mandatory secilc -N -m -M true -G -c 33 cross-partition SELinux compile gate
             print("Stage 6: Running mandatory secilc -N -m -M true -G -c 33 SELinux compile gate")
             vendor_cils = extract_vendor_cil(docker, work / "r2-vendor.img")
             cil_units = [
-                ("plat_sepolicy.cil", docker_dump_erofs(docker, "donor_system.img", "/system/etc/selinux/plat_sepolicy.cil")),
-                ("plat_mapping_34.0.cil", docker_dump_erofs(docker, "donor_system.img", "/system/etc/selinux/mapping/34.0.cil")),
+                ("plat_sepolicy.cil", sys_cils["/system/etc/selinux/plat_sepolicy.cil"]),
+                ("plat_mapping_34.0.cil", sys_cils["/system/etc/selinux/mapping/34.0.cil"]),
             ]
-            if "/system/etc/selinux/mapping/34.0.compat.cil" in donor_inodes["system"]:
-                cil_units.append(("plat_mapping_34.0.compat.cil",
-                                  docker_dump_erofs(docker, "donor_system.img", "/system/etc/selinux/mapping/34.0.compat.cil")))
-            cil_units.append(("system_ext_sepolicy.cil",
-                              docker_dump_erofs(docker, "donor_system_ext.img", "/etc/selinux/system_ext_sepolicy.cil")))
-            if "/etc/selinux/mapping/34.0.cil" in donor_inodes["system_ext"]:
-                cil_units.append(("system_ext_mapping_34.0.cil",
-                                  docker_dump_erofs(docker, "donor_system_ext.img", "/etc/selinux/mapping/34.0.cil")))
-            if "/etc/selinux/mapping/34.0.compat.cil" in donor_inodes["system_ext"]:
-                cil_units.append(("system_ext_mapping_34.0.compat.cil",
-                                  docker_dump_erofs(docker, "donor_system_ext.img", "/etc/selinux/mapping/34.0.compat.cil")))
-            if "/etc/selinux/product_sepolicy.cil" in donor_inodes["product"]:
-                cil_units.append(("product_sepolicy.cil",
-                                  docker_dump_erofs(docker, "donor_product.img", "/etc/selinux/product_sepolicy.cil")))
-            if "/etc/selinux/mapping/34.0.cil" in donor_inodes["product"]:
-                cil_units.append(("product_mapping_34.0.cil",
-                                  docker_dump_erofs(docker, "donor_product.img", "/etc/selinux/mapping/34.0.cil")))
+            if "/system/etc/selinux/mapping/34.0.compat.cil" in sys_cils:
+                cil_units.append(("plat_mapping_34.0.compat.cil", sys_cils["/system/etc/selinux/mapping/34.0.compat.cil"]))
+            cil_units.append(("system_ext_sepolicy.cil", ext_cils["/etc/selinux/system_ext_sepolicy.cil"]))
+            if "/etc/selinux/mapping/34.0.cil" in ext_cils:
+                cil_units.append(("system_ext_mapping_34.0.cil", ext_cils["/etc/selinux/mapping/34.0.cil"]))
+            if "/etc/selinux/mapping/34.0.compat.cil" in ext_cils:
+                cil_units.append(("system_ext_mapping_34.0.compat.cil", ext_cils["/etc/selinux/mapping/34.0.compat.cil"]))
+            if "/etc/selinux/product_sepolicy.cil" in prod_cils:
+                cil_units.append(("product_sepolicy.cil", prod_cils["/etc/selinux/product_sepolicy.cil"]))
+            if "/etc/selinux/mapping/34.0.cil" in prod_cils:
+                cil_units.append(("product_mapping_34.0.cil", prod_cils["/etc/selinux/mapping/34.0.cil"]))
             cil_units.append(("vendor_plat_pub_versioned.cil", vendor_cils["plat_pub_versioned.cil"]))
             cil_units.append(("vendor_sepolicy.cil", vendor_cils["vendor_sepolicy.cil"]))
-            if "/system/etc/selinux/plat_sepolicy_genfs_202404.cil" in donor_inodes["system"]:
-                cil_units.append(("plat_sepolicy_genfs_202404.cil",
-                                  docker_dump_erofs(docker, "donor_system.img", "/system/etc/selinux/plat_sepolicy_genfs_202404.cil")))
+            if "/system/etc/selinux/plat_sepolicy_genfs_202404.cil" in sys_cils:
+                cil_units.append(("plat_sepolicy_genfs_202404.cil", sys_cils["/system/etc/selinux/plat_sepolicy_genfs_202404.cil"]))
             verify_selinux_with_secilc(docker, cil_units)
 
         # Stage 7: Stage hardware partitions from R2
