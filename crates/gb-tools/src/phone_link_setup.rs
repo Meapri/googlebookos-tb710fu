@@ -105,7 +105,7 @@ fn path(n: Node<'_, '_>) -> Result<Vec<usize>> {
 }
 fn focus(text: &str, owner: u32) -> Result<()> {
     ensure!(
-        owner == 11 && text.len() <= 16384,
+        (10..1000).contains(&owner) && text.len() <= 16384,
         "Phone Link focus owner/budget refused"
     );
     let lines: Vec<_> = text
@@ -119,12 +119,13 @@ fn focus(text: &str, owner: u32) -> Result<()> {
         .and_then(|s| s.strip_suffix('}'))
         .context("focus format refused")?;
     let fields: Vec<_> = body.split_whitespace().collect();
+    let expected_user = format!("u{owner}");
     ensure!(
         fields.len() == 3
             && fields[0].len() <= 16
             && !fields[0].is_empty()
             && fields[0].bytes().all(|b| b.is_ascii_hexdigit())
-            && fields[1] == "u11"
+            && fields[1] == expected_user
             && matches!(fields[2], SHORT | FULL),
         "exact owner Phone Link popup not focused"
     );

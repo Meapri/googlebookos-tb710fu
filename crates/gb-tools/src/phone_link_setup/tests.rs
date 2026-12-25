@@ -71,9 +71,16 @@ fn plans_only_fixed_label_with_explicit_visibility_unknown() {
 }
 #[test]
 fn rejects_wrong_owner_focus_and_fake_component_suffix() {
+    let focus_u10 = FOCUS.replace("u11", "u10");
+    assert!(plan_get_started(&fixture(""), &focus_u10, 10).is_ok());
+    assert!(plan_get_started(&fixture(""), &focus_u10, 11).is_err());
+    assert!(plan_get_started(&fixture(""), FOCUS, 10).is_err());
     assert!(plan_get_started(&fixture(""), FOCUS, 0).is_err());
+    assert!(plan_get_started(&fixture(""), &FOCUS.replace("u11", "u0"), 0).is_err());
+    assert!(plan_get_started(&fixture(""), &FOCUS.replace("u11", "u1000"), 1000).is_err());
     for f in [
         FOCUS.replace("u11", "u0"),
+        FOCUS.replace("u11", "u10"),
         FOCUS.replace(
             ".RemoteAppsLauncherActivity",
             ".RemoteAppsLauncherActivityFake",

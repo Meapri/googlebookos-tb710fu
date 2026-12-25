@@ -95,6 +95,9 @@ fn unavailable_foreign_wrong_scroll_and_geometry_refused() {
         assert!(!ok(&xml));
     }
     assert!(inspect_qr_state_qualified(&fixture(""), FOCUS, 0).is_err());
+    let focus_u10 = FOCUS.replace("u11", "u10");
+    assert!(inspect_qr_state_qualified(&fixture(""), &focus_u10, 10).is_ok());
+    assert!(inspect_qr_state_qualified(&fixture(""), &focus_u10, 11).is_err());
     let image = node("android.widget.ImageView", "[200,100][400,300]", "", QR, "");
     let caption = node("android.widget.TextView", "[100,350][500,450]", QR, "", "");
     let a = node(
