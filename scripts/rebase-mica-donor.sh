@@ -2997,15 +2997,19 @@ def main(argv):
                 print("\nPlan verified (Stages 0-2). No output images written.")
                 return
 
-            # Stage R2 system/product/system_ext into Docker to extract carry-over assets
-            r2_sys_sha = stage_file_to_docker(docker, work / "r2-system.img", "r2_system.img")
-            r2_prod_sha = stage_file_to_docker(docker, work / "r2-product.img", "r2_product.img")
-            r2_ext_sha = stage_file_to_docker(docker, work / "r2-system_ext.img", "r2_system_ext.img")
-            r2_prod_entries = inode_metadata(work / "r2-product.img", r2_prod_sha)
-            r2_ext_entries = inode_metadata(work / "r2-system_ext.img", r2_ext_sha)
+            # Extract single carry-over assets from R2 system & product sequentially to keep Docker /tmp lean
+            stage_file_to_docker(docker, work / "r2-system.img", "r2_system.img")
             r2_matrix_xml = docker_dump_erofs(docker, "r2_system.img", "/system/etc/vintf/compatibility_matrix.device.xml")
+            run(*docker, "rm", "-f", "r2_system.img")
+
+            r2_prod_sha = stage_file_to_docker(docker, work / "r2-product.img", "r2_product.img")
+            r2_prod_entries = inode_metadata(work / "r2-product.img", r2_prod_sha)
             r2_main_user_apk = docker_dump_erofs(docker, "r2_product.img", "/overlay/GooglebookPortMainUser.apk")
             r2_main_user_meta = r2_prod_entries["/overlay/GooglebookPortMainUser.apk"]["metadata"]
+            run(*docker, "rm", "-f", "r2_product.img")
+
+            r2_ext_sha = stage_file_to_docker(docker, work / "r2-system_ext.img", "r2_system_ext.img")
+            r2_ext_entries = inode_metadata(work / "r2-system_ext.img", r2_ext_sha)
 
             changes = {}
             # Stage 3: Rebase system
