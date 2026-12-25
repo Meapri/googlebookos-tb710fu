@@ -216,9 +216,42 @@ def check_payloads(package, stage=None):
     return verified
 
 
-def check_source_lp(path):
-    # A factory super prefix replaces all LP metadata copies. Reject snapshots,
-    # alternate slots and nonempty logical B partitions before replacing it.
+def _verify_lp_slot(slot_bytes, label, parse_extents=False):
+    require(struct.unpack_from("<4sHHI", slot_bytes) == (b"0PLA", 10, 2, 256)
+            and struct.unpack_from("<I", slot_bytes, 128)[0] & ~1 == 0,
+            f"unsupported 025 LP header ({label})")
+    length = struct.unpack_from("<I", slot_bytes, 44)[0]
+    require(256 + length <= len(slot_bytes)
+            and hashlib.sha256(slot_bytes[:12] + bytes(32) + slot_bytes[44:256]).digest() == slot_bytes[12:44]
+            and hashlib.sha256(slot_bytes[256:256+length]).digest() == slot_bytes[48:80],
+            f"bad LP header or tables SHA-256 ({label})")
+    p_off, p_cnt, p_sz = struct.unpack_from("<III", slot_bytes, 80)
+    require(p_sz == 52 and 0 < p_cnt <= 128 and p_off + p_cnt * p_sz <= length,
+            f"invalid 025 LP partition table ({label})")
+    e_off, e_cnt, e_sz = struct.unpack_from("<III", slot_bytes, 92)
+    if parse_extents:
+        require(e_sz == 24 and e_off + e_cnt * e_sz <= length,
+                f"invalid 025 LP extent table ({label})")
+    parts = {}
+    for i in range(p_cnt):
+        raw_name, flags, first_ext, num_ext = struct.unpack_from("<36sIII", slot_bytes, 256 + p_off + i * p_sz)
+        name = raw_name.split(b"\0", 1)[0].decode("ascii")
+        if parse_extents:
+            require(first_ext + num_ext <= e_cnt, f"invalid LP extent index for {name}")
+            exts = [struct.unpack_from("<QIQI", slot_bytes, 256 + e_off + (first_ext + j) * e_sz)
+                    for j in range(num_ext)]
+        else:
+            exts = num_ext
+        parts[name] = (flags, exts)
+    return parts
+
+
+def check_source_lp(path, allow_merged_ota=False):
+    # A factory super prefix replaces all LP metadata copies. By default reject
+    # any differing slots or snapshots. With --allow-merged-ota-super, allow
+    # post-OTA A/B super layouts ONLY when every slot's primary==backup copy is
+    # intact, OVERLAYS_ACTIVE==0, and every active slot-A -cow partition proves
+    # 100% completion (num_merge_ops == target 4KiB block count) in its COW header.
     with path.open("rb") as f:
         data = f.read(405504)
     require(len(data) == 405504 and data[4096:4148] == data[8192:8244]
@@ -229,21 +262,46 @@ def check_source_lp(path):
     require(hashlib.sha256(geometry[:8] + bytes(32) + geometry[40:]).digest() == geometry[8:40],
             "bad LP geometry SHA-256")
     primary = data[12288:12288+65536]
-    require(data[12288:] == primary * 6, "025 LP copies differ, possible OTA in progress")
-    require(struct.unpack_from("<4sHHI", primary) == (b"0PLA", 10, 2, 256)
-            and struct.unpack_from("<I", primary, 128)[0] & ~1 == 0, "unsupported 025 LP header")
-    length = struct.unpack_from("<I", primary, 44)[0]
-    require(256 + length <= len(primary)
-            and hashlib.sha256(primary[:12] + bytes(32) + primary[44:256]).digest() == primary[12:44]
-            and hashlib.sha256(primary[256:256+length]).digest() == primary[48:80],
-            "bad LP header or tables SHA-256")
-    start, count, size = struct.unpack_from("<III", primary, 80)
-    require(size == 52 and 0 < count <= 128 and start + count * size <= length,
-            "invalid 025 LP partition table")
-    for i in range(count):
-        name, flags, _, extents = struct.unpack_from("<36sIII", primary, 256 + start + i*size)
-        require(flags == 1 and (name.rstrip(b"\0").endswith(b"_a") or extents == 0),
-                "025 has snapshots or nonempty logical partitions outside slot A")
+    if not allow_merged_ota:
+        require(data[12288:] == primary * 6, "025 LP copies differ, possible OTA in progress")
+        parts = _verify_lp_slot(primary, "slot 0", parse_extents=False)
+        for name, (flags, num_ext) in parts.items():
+            require(flags == 1 and (name.endswith("_a") or num_ext == 0),
+                    "025 has snapshots or nonempty logical partitions outside slot A")
+        return
+    # Paired primary==backup check across all 3 metadata slots.
+    slot_parts = []
+    for slot_idx in range(3):
+        p_off = 12288 + slot_idx * 65536
+        b_off = 12288 + (3 + slot_idx) * 65536
+        slot_p = data[p_off:p_off + 65536]
+        slot_b = data[b_off:b_off + 65536]
+        require(slot_p == slot_b, f"025 LP primary != backup on slot {slot_idx}")
+        slot_parts.append(_verify_lp_slot(slot_p, f"slot {slot_idx}", parse_extents=True))
+    active = slot_parts[0]
+    with path.open("rb") as f:
+        for name, (_flags, exts) in active.items():
+            if not name.endswith("-cow") or not exts:
+                continue
+            target_name = name[:-4]
+            require(target_name in active and active[target_name][1],
+                    f"orphan COW partition in slot 0: {name}")
+            target_sectors = sum(ext[0] for ext in active[target_name][1])
+            require((target_sectors * 512) % SECTOR == 0, f"unaligned target partition: {target_name}")
+            target_blocks = (target_sectors * 512) // SECTOR
+            cow_length, cow_kind, cow_start_512, cow_dev = exts[0]
+            require(cow_kind == 0 and cow_dev == 0 and cow_length >= 8, f"unsupported COW extent: {name}")
+            f.seek(cow_start_512 * 512)
+            hdr = f.read(38)
+            require(len(hdr) == 38, f"truncated COW header: {name}")
+            magic, major, _minor, hdr_sz, _ftr_sz, _op_sz, blk_sz, _cluster, merge_ops, _buf = (
+                struct.unpack_from("<QHHHHHIIQI", hdr)
+            )
+            require(magic == 0x436F77634F572121 and major in (2, 3) and hdr_sz >= 38 and blk_sz == SECTOR,
+                    f"unrecognized COW header in {name}")
+            require(merge_ops == target_blocks,
+                    f"incomplete Virtual A/B merge in {name}: {merge_ops}/{target_blocks} blocks")
+            print(f"Verified 100% merged residual COW {name}: {merge_ops}/{target_blocks} blocks", flush=True)
 
 
 def avb_info(path):
@@ -318,7 +376,7 @@ def flat_backup(folder, serial):
     return SimpleNamespace(identity={"serial": serial}, tables=None, hashes=hashes, suffix=".bin")
 
 
-def check_backup(folder, serial):
+def check_backup(folder, serial, allow_merged_ota=False):
     require(folder.is_dir() and not folder.is_symlink(), "expected a private 025 backup directory")
     require(regular(folder / "SHA256SUMS") <= 65536, "oversized backup SHA256SUMS")
     record = native_backup(folder, serial) if os.path.lexists(folder / MANIFEST) else flat_backup(folder, serial)
@@ -332,7 +390,7 @@ def check_backup(folder, serial):
             record.checks[name] = checked_image(f, sectors * SECTOR, record.hashes[path.name], path.name)
     require(stock_build(record.images["vbmeta_system_a"].read_bytes()) == SOURCE,
             "expected Lenovo TB710FU stock 025")
-    check_source_lp(record.images["super"])
+    check_source_lp(record.images["super"], allow_merged_ota=allow_merged_ota)
     return record
 
 
@@ -418,6 +476,9 @@ def main():
                    default=STOCK / (PACKAGE + ".7z"), help="verified 059 .7z or extracted image directory")
     p.add_argument("--backup", type=Path, help="intact 025 backup (required to execute)")
     p.add_argument("--serial", help="original UFS serial, required for a flat .bin backup with SHA256SUMS")
+    p.add_argument("--allow-merged-ota-super", action="store_true",
+                   help="accept post-OTA A/B super layouts when every slot's primary==backup is intact, "
+                        "OVERLAYS_ACTIVE==0, and every slot-A -cow header proves 100%% merge completion")
     args = p.parse_args(sys.argv[3:])
     require(args.serial is None or args.backup, "--serial requires --backup DIR")
     if args.execute:
@@ -438,7 +499,7 @@ def main():
     print("Requires already-active A. Set UFS boot LUN 1 only after every write verifies.")
     print("Back up personal data separately. Changed pvmfw or rollback indices can prevent restoring 025.")
     if args.backup:
-        backup = check_backup(args.backup.absolute(), args.serial)
+        backup = check_backup(args.backup.absolute(), args.serial, allow_merged_ota=args.allow_merged_ota_super)
         print("Verified 025 files. Expected UFS serial", backup.identity["serial"])
     if not args.execute:
         print("To proceed, supply --backup DIR --execute and type UPGRADE 059 at the terminal.")
