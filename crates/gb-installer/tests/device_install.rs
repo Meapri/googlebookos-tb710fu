@@ -27,6 +27,16 @@ fn avb(script: &Path, args: &[String]) {
     a.extend_from_slice(args);
     run("python3", &a);
 }
+
+// An unrelated lock error must never count as a successful safety check.
+fn assert_rejected<T: std::fmt::Debug>(result: anyhow::Result<T>, reason: &str) {
+    let error = result.unwrap_err();
+    assert!(
+        format!("{error:#}").contains(reason),
+        "expected {reason:?}, got {error:#}"
+    );
+}
+
 struct Fixture {
     _temp: tempfile::TempDir,
     root: PathBuf,
@@ -429,20 +439,51 @@ fn signed_personalization_preview_and_partial_failure_are_device_bound() {
         .unwrap();
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     assert_eq!(before, f.calls().len());
-    assert!(gb_installer::flash(&f.work, &f.edl, |_| Ok(false)).is_err());
+    let cancelled = gb_installer::flash(&f.work, &f.edl, |_| {
+        // The flash owns the directory even while waiting for confirmation.
+        // A second installer must stop before reading the journal or using EDL.
+        let reset = Command::new(env!("CARGO_BIN_EXE_gb-install"))
+            .args(["reset", "--work"])
+            .arg(&f.work)
+            .args([
+                "--serial",
+                "TESTUFS",
+                "--edl-client",
+                "unused",
+                "--loader",
+                "unused",
+            ])
+            .output()?;
+        let stderr = String::from_utf8_lossy(&reset.stderr);
+        assert!(
+            !reset.status.success()
+                && stderr.contains("another installer owns this work directory"),
+            "{stderr}"
+        );
+        Ok(false)
+    });
+    assert_rejected(cancelled, "flash cancelled");
     assert!(!f.work.join("flash-journal.json").exists());
     fs::write(f.root.join("fail-product"), b"").unwrap();
-    let error = gb_installer::flash(&f.work, &f.edl, |_| Ok(true)).unwrap_err();
-    assert!(format!("{error:#}").contains("program NACK"), "{error:#}");
+    assert_rejected(
+        gb_installer::flash(&f.work, &f.edl, |_| Ok(true)),
+        "program NACK",
+    );
     let count = f.calls().len();
-    assert!(gb_installer::flash(&f.work, &f.edl, |_| Ok(true)).is_err());
+    assert_rejected(
+        gb_installer::flash(&f.work, &f.edl, |_| Ok(true)),
+        "a prior flash attempt exists",
+    );
     assert_eq!(count, f.calls().len());
     let j: serde_json::Value =
         serde_json::from_slice(&fs::read(f.work.join("flash-journal.json")).unwrap()).unwrap();
     assert_eq!(j["status"], "in_progress");
     assert_eq!(j["completed"].as_array().unwrap().len(), 1);
     assert_eq!(j["pending"]["partition"], "product_a");
-    assert!(gb_installer::reset(&f.work, &f.edl).is_err());
+    assert_rejected(
+        gb_installer::reset(&f.work, &f.edl),
+        "reset requires this plan's completed verified flash",
+    );
     assert!(!f.calls().contains(&"reset".into()));
 }
 #[test]
@@ -524,24 +565,35 @@ fn changed_layout_and_failed_device_digest_stop_before_further_writes() {
     f.prepare().unwrap();
     let disk = fs::read(f.root.join("lun.img")).unwrap();
     f.edl.change(4096 + 16);
-    assert!(gb_installer::flash(&f.work, &f.edl, |_| Ok(true)).is_err());
+    assert_rejected(
+        gb_installer::flash(&f.work, &f.edl, |_| Ok(true)),
+        "GPT header CRC mismatch",
+    );
     assert!(!f.work.join("flash-journal.json").exists());
     fs::write(f.root.join("lun.img"), disk).unwrap();
     let loader = fs::read(f.root.join("loader.melf")).unwrap();
     fs::write(f.root.join("loader.melf"), b"another programmer").unwrap();
-    let error = gb_installer::flash(&f.work, &f.edl, |_| Ok(true)).unwrap_err();
-    assert!(error.to_string().contains("loader_sha256"), "{error:#}");
+    assert_rejected(
+        gb_installer::flash(&f.work, &f.edl, |_| Ok(true)),
+        "loader_sha256",
+    );
     assert!(!f.work.join("flash-journal.json").exists());
     fs::write(f.root.join("loader.melf"), loader).unwrap();
     fs::write(f.root.join("bad-digest"), b"").unwrap();
-    assert!(gb_installer::flash(&f.work, &f.edl, |_| Ok(true)).is_err());
+    assert_rejected(
+        gb_installer::flash(&f.work, &f.edl, |_| Ok(true)),
+        "device digest mismatch",
+    );
     let writes: Vec<_> = f
         .calls()
         .into_iter()
         .filter(|s| s.ends_with(".img"))
         .collect();
     assert_eq!(writes, vec!["system.img"]);
-    assert!(gb_installer::reset(&f.work, &f.edl).is_err());
+    assert_rejected(
+        gb_installer::reset(&f.work, &f.edl),
+        "reset requires this plan's completed verified flash",
+    );
 }
 #[test]
 fn gpt_lp_mapping_checks_primary_backup_active_slot_and_image_sizes() {
@@ -767,10 +819,16 @@ fn ltbox_export_uses_only_prepared_device_ranges_and_blocks_native_replay() {
         hash_file(&f.root.join("loader.melf")).unwrap()
     );
     let count = f.calls().len();
-    assert!(gb_installer::flash(&f.work, &f.edl, |_| Ok(true)).is_err());
+    assert_rejected(
+        gb_installer::flash(&f.work, &f.edl, |_| Ok(true)),
+        "handed to LTBox",
+    );
     assert_eq!(f.calls().len(), count);
     assert!(!f.work.join("flash-journal.json").exists());
-    assert!(gb_installer::ltbox::export(&f.work, &f.edl, &f.root.join("loader.melf")).is_err());
+    assert_rejected(
+        gb_installer::ltbox::export(&f.work, &f.edl, &f.root.join("loader.melf")),
+        "existing handoff",
+    );
 }
 #[test]
 #[ignore = "requires host Python3 and OpenSSL; simulated EDL only"]
@@ -805,7 +863,10 @@ fn ltbox_postverification_reads_nine_digests_and_records_failures_without_writes
     assert_eq!(report()["reset_sent"], false);
     assert_eq!(report()["runtime_verified"], false);
     f.edl.change(plan.writes["system"].start_sector * 4096);
-    assert!(gb_installer::ltbox::verify(&f.work, &f.edl).is_err());
+    assert_rejected(
+        gb_installer::ltbox::verify(&f.work, &f.edl),
+        "device digest mismatch: system_a",
+    );
     assert_eq!(report()["status"], "failed");
     assert_eq!(report()["verified"], json!([]));
     assert!(!f.work.join("flash-journal.json").exists());
@@ -819,14 +880,23 @@ fn ltbox_export_rejects_changed_programmer_images_and_device_layout() {
     let bad = f.root.join("wrong-loader");
     fs::write(&bad, b"wrong").unwrap();
     let count = f.calls().len();
-    assert!(gb_installer::ltbox::export(&f.work, &f.edl, &bad).is_err());
+    assert_rejected(
+        gb_installer::ltbox::export(&f.work, &f.edl, &bad),
+        "loader differs",
+    );
     assert_eq!(count, f.calls().len());
     let disk = fs::read(f.root.join("lun.img")).unwrap();
     f.edl.change(4096 + 16);
-    assert!(gb_installer::ltbox::export(&f.work, &f.edl, &f.root.join("loader.melf")).is_err());
+    assert_rejected(
+        gb_installer::ltbox::export(&f.work, &f.edl, &f.root.join("loader.melf")),
+        "GPT header CRC mismatch",
+    );
     fs::write(f.root.join("lun.img"), disk).unwrap();
     fs::write(f.work.join("images/system.img"), b"modified").unwrap();
-    assert!(gb_installer::ltbox::export(&f.work, &f.edl, &f.root.join("loader.melf")).is_err());
+    assert_rejected(
+        gb_installer::ltbox::export(&f.work, &f.edl, &f.root.join("loader.melf")),
+        "prepared image changed: system",
+    );
     assert!(!f.work.join("ltbox").exists());
     assert!(!f.work.join("ltbox-handoff.json").exists());
     assert!(f.calls().iter().all(|c| c == "read"));

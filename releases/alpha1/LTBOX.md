@@ -30,17 +30,21 @@ Follow LTBox's [USB and platform setup instructions](https://miner7222.github.io
 On Windows and Linux, use **Settings → Qualcomm USB driver → userspace** for
 this workflow, alongside the libusb-based preparation client. Install the
 required driver/access rules, then reconnect USB. LTBox's default kernel-driver
-mode is a different transport. On macOS, LTBox bundles libusb; the command-line
-Python environment still needs the libusb setup from [INSTALL.md](INSTALL.md).
+mode is a different transport. LTBox bundles libusb on macOS. The separate
+command-line EDL client requires Python 3.10+ and its own libusb installation.
+On Apple Silicon, follow the [macOS setup](INSTALL.md#apple-silicon-macos)
+to check the Python environment and Homebrew libusb discovery.
 Confirm both clients can access EDL separately before proceeding.
 
 Use the matching stock TB710FU `xbl_s_devprg_ns.melf` programmer described in
 [Before starting](INSTALL.md#before-starting). LTBox does not make a mismatched
 programmer, firmware base or signing chain compatible.
 
-This ROM supports **TB710FU**, SM8650Q, with the Android 16 global base
+Alpha 1 targets **TB710FU**, SM8650Q, with the Android 16 global base
 `ZUI_17.5.04.059_260327_ROW` / `BP2A.250605.031.A3` and active slot A.
-Check the model code, not just the tablet's retail name.
+The 8 GB development results do not qualify the **12 GB ROW** tablet or native
+macOS USB flashing. For 12 GB bring-up, [capture the stock baseline](INSTALL.md#capture-the-12-gb-stock-baseline-before-entering-edl)
+while the tablet still runs ZUI.
 
 Before changing anything:
 
@@ -200,6 +204,7 @@ For a clean install, enter matching stock recovery and factory-reset after
 backing up personal data. That reset erases user data. Follow
 [First boot](INSTALL.md#4-reset-and-first-boot) for setup and the main-user caveat;
 the native installer's `reset` command is reserved for its own verified journal.
+After boot, [compare the 12 GB peripherals with stock](INSTALL.md#5-check-the-12-gb-tablet-after-boot).
 Read [known issues](KNOWN_ISSUES.md), including Terminal's 2 GiB policy and the
 lack of a port OTA channel.
 

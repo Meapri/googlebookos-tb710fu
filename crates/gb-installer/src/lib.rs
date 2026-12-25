@@ -482,7 +482,17 @@ pub fn commands(plan: &Plan, work: &Path) -> Vec<Value> {
         "range":plan.writes[*n],"image":work.join("images").join(format!("{n}.img")),"sha256":plan.images[*n].sha256})).collect()
 }
 
-fn lock_work(work: &Path) -> Result<File> {
+struct WorkLock(File);
+
+impl Drop for WorkLock {
+    fn drop(&mut self) {
+        // A concurrent spawn can retain the open file description until exec.
+        // Closing our descriptor alone would leave flock held in that window.
+        let _ = fs2::FileExt::unlock(&self.0);
+    }
+}
+
+fn lock_work(work: &Path) -> Result<WorkLock> {
     let lock = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -491,7 +501,7 @@ fn lock_work(work: &Path) -> Result<File> {
         .open(work.join(".install-lock"))?;
     fs2::FileExt::try_lock_exclusive(&lock)
         .context("another installer owns this work directory")?;
-    Ok(lock)
+    Ok(WorkLock(lock))
 }
 /// Host tools must match preparation exactly. Name differences such as a forgotten
 /// --python or --libusb option.
@@ -602,13 +612,7 @@ pub fn flash(
 }
 /// Reset is separate from flashing and only available for a fully verified plan.
 pub fn reset(work: &Path, device: &dyn Device) -> Result<()> {
-    let lock = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(work.join(".install-lock"))?;
-    fs2::FileExt::try_lock_exclusive(&lock)?;
+    let _lock = lock_work(work)?;
     let p = load_plan(work)?;
     let j: Value = checked_json(&work.join("flash-journal.json"))?;
     ensure!(
@@ -675,6 +679,32 @@ fn verify_device_fingerprint(boot: &Metadata) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn work_lock_release_does_not_wait_for_inherited_descriptors() {
+        let work = tempfile::tempdir().unwrap();
+        let owner = lock_work(work.path()).unwrap();
+        // Hold the same open file description across release, as a concurrent
+        // child spawn can do before closing its inherited descriptors.
+        let inherited = owner.0.try_clone().unwrap();
+        let contender = File::options()
+            .read(true)
+            .write(true)
+            .open(work.path().join(".install-lock"))
+            .unwrap();
+        assert_eq!(
+            fs2::FileExt::try_lock_exclusive(&contender)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        drop(owner);
+        fs2::FileExt::try_lock_exclusive(&contender).unwrap();
+        drop(inherited);
+        assert!(lock_work(work.path()).is_err());
+    }
+
     fn metadata(index: u64) -> Metadata {
         Metadata {
             offset: 0,
