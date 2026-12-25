@@ -1,0 +1,1525 @@
+--- a/src/gb_android_image_bridge.h
++++ b/src/gb_android_image_bridge.h
+@@ -205,7 +205,7 @@
+    VkFence fence;
+    int sync_fd, import_fd;
+    bool copied, pending, failed, blit;
+-   bool producer_late; /* last producer wait timed out; probe without blocking */
++   bool producer_late; /* suppress repeated not-ready reports */
+    struct gb_android_image *quarantine_next; /* gb_image_budget_lock */
+    bool diagnostic_counted, diagnostic_quarantined, diagnostic_pending;
+    uint64_t destination_bytes;
+@@ -248,7 +248,80 @@
+ };
+ #define GB_I(name) do { g->name = (PFN_vk##name)g->library.GetInstanceProcAddr(g->instance, "vk" #name); if (!g->name) goto fail; } while (0)
+ #define GB_D(name) do { g->name = (PFN_vk##name)g->GetDeviceProcAddr(g->device, "vk" #name); if (!g->name) goto fail; } while (0)
+-#define GB_VK(stage, expression) do { VkResult r = (expression); if (r != VK_SUCCESS) { exhausted = r==VK_ERROR_OUT_OF_HOST_MEMORY || r==VK_ERROR_OUT_OF_DEVICE_MEMORY || r==VK_ERROR_TOO_MANY_OBJECTS; gb_image_diag_failure("vulkan_failure",stage,r,true,g->width,g->height); gb_image_log(stage, r, g->width, g->height); goto fail; } } while (0)
++#define GB_VK(stage, expression) do { VkResult r = (expression); if (r != VK_SUCCESS) { exhausted = r==VK_ERROR_DEVICE_LOST || r==VK_ERROR_OUT_OF_HOST_MEMORY || r==VK_ERROR_OUT_OF_DEVICE_MEMORY || r==VK_ERROR_TOO_MANY_OBJECTS; gb_image_diag_failure("vulkan_failure",stage,r,true,g->width,g->height); gb_image_log(stage, r, g->width, g->height); goto fail; } } while (0)
++
++/* Reuse only IDLE, fully drained devices during swapchain overlap. No two
++ * images ever own the same queue. The cache holds no fd, AHB, fence, pool,
++ * image or allocation. The last active owner and every reset drain it.
++ * Like the quarantine, transfer ownership under the short accounting lock
++ * but call no Vulkan function or library destructor while holding it. */
++#define GB_IDLE_DEVICES 4u
++struct gb_idle_device {
++   struct vulkan_library library;
++   VkInstance instance;
++   VkPhysicalDevice physical;
++   VkDevice device;
++   uint32_t family;
++   PFN_vkDestroyDevice destroy_device;
++   PFN_vkDestroyInstance destroy_instance;
++};
++static struct gb_idle_device gb_idle[GB_IDLE_DEVICES];
++static unsigned gb_idle_count;
++
++static void gb_devices_flush(void)
++{
++   struct gb_idle_device old[GB_IDLE_DEVICES];
++   pthread_mutex_lock(&gb_image_budget_lock);
++   unsigned n = gb_idle_count;
++   for (unsigned i = 0; i < n; i++) {
++      old[i] = gb_idle[i];
++      gb_idle[i] = (struct gb_idle_device){0};
++   }
++   gb_idle_count = 0;
++   pthread_mutex_unlock(&gb_image_budget_lock);
++   for (unsigned i = 0; i < n; i++) {
++      old[i].destroy_device(old[i].device, NULL);
++      old[i].destroy_instance(old[i].instance, NULL);
++      vkr_library_unload(&old[i].library);
++   }
++}
++
++static bool gb_device_reuse(struct gb_android_image *g)
++{
++   pthread_mutex_lock(&gb_image_budget_lock);
++   bool reused = gb_idle_count > 0;
++   if (reused) {
++      struct gb_idle_device *entry = &gb_idle[--gb_idle_count];
++      g->library = entry->library;
++      g->instance = entry->instance;
++      g->physical = entry->physical;
++      g->device = entry->device;
++      g->family = entry->family;
++      g->DestroyDevice = entry->destroy_device;
++      g->DestroyInstance = entry->destroy_instance;
++      *entry = (struct gb_idle_device){0};
++   }
++   pthread_mutex_unlock(&gb_image_budget_lock);
++   return reused;
++}
++
++static bool gb_device_keep(struct gb_android_image *g)
++{
++   if (!g->copied || g->pending || g->failed || g->diagnostic_quarantined ||
++       !g->DestroyDevice || !g->DestroyInstance || !g->fence)
++      return false;
++   pthread_mutex_lock(&gb_image_budget_lock);
++   bool keep = gb_idle_count < GB_IDLE_DEVICES && atomic_load(&gb_image_diag.active) > 1;
++   if (keep) {
++      gb_idle[gb_idle_count++] = (struct gb_idle_device) {
++         .library = g->library, .instance = g->instance, .physical = g->physical,
++         .device = g->device, .family = g->family, .destroy_device = g->DestroyDevice,
++         .destroy_instance = g->DestroyInstance,
++      };
++   }
++   pthread_mutex_unlock(&gb_image_budget_lock);
++   return keep;
++}
+ 
+ /* Nothing on the GPU uses this image any more. For this purpose the Vulkan
+  * specification ("Lost Device") makes VK_ERROR_DEVICE_LOST equal to VK_SUCCESS.
+@@ -283,13 +356,15 @@
+       if (g->destination && g->DestroyImage) g->DestroyImage(g->device,g->destination,NULL);
+       if (g->source_memory && g->FreeMemory) g->FreeMemory(g->device,g->source_memory,NULL);
+       if (g->destination_memory && g->FreeMemory) g->FreeMemory(g->device,g->destination_memory,NULL);
+-      if (g->DestroyDevice) g->DestroyDevice(g->device,NULL);
+    }
+    if (g->sync_fd >= 0) close(g->sync_fd);
+    if (g->import_fd >= 0) close(g->import_fd);
+    if (g->ahb && g->release) g->release(g->ahb);
+-   if (g->instance && g->DestroyInstance) g->DestroyInstance(g->instance,NULL);
+-   vkr_library_unload(&g->library);
++   if (!gb_device_keep(g)) {
++      if (g->device && g->DestroyDevice) g->DestroyDevice(g->device,NULL);
++      if (g->instance && g->DestroyInstance) g->DestroyInstance(g->instance,NULL);
++      vkr_library_unload(&g->library);
++   }
+    if (g->native_library) dlclose(g->native_library);
+    if (g->diagnostic_counted) {
+       atomic_fetch_sub(g->diagnostic_quarantined?&gb_image_diag.quarantined:&gb_image_diag.active,1);
+@@ -302,6 +377,7 @@
+    if (!gb_image_budget_release(backing_charge))
+       gb_image_diag_failure_budget("accounting_failure","release",EIO,false,0,0,backing_charge);
+    if (complete) atomic_fetch_add(&gb_image_epoch,1);
++   if (!atomic_load(&gb_image_diag.active)) gb_devices_flush();
+ }
+ 
+ /* Images whose owner is gone but whose last copy is not proven complete. Each
+@@ -344,6 +420,7 @@
+       if (g->diagnostic_counted) {
+          atomic_fetch_sub(&gb_image_diag.active,1);atomic_fetch_add(&gb_image_diag.quarantined,1);
+          g->diagnostic_quarantined=true;
++         if (!atomic_load(&gb_image_diag.active)) gb_devices_flush();
+       }
+       gb_image_diag_failure("destroy_quarantine","fence_status",status,g->GetFenceStatus!=NULL,g->width,g->height);
+       gb_image_log("quarantine_pending",-1,g->width,g->height);
+@@ -419,26 +496,32 @@
+    g->allocate=(int (*)(const struct gb_ahb_desc *,struct AHardwareBuffer **))dlsym(g->native_library,"AHardwareBuffer_allocate");
+    g->describe=(void (*)(const struct AHardwareBuffer *,struct gb_ahb_desc *))dlsym(g->native_library,"AHardwareBuffer_describe");
+    g->release=(void (*)(struct AHardwareBuffer *))dlsym(g->native_library,"AHardwareBuffer_release");
+-   if (!g->allocate || !g->describe || !g->release || !vkr_library_load(&g->library)) goto fail;
+-   PFN_vkCreateInstance create=(PFN_vkCreateInstance)g->library.GetInstanceProcAddr(VK_NULL_HANDLE,"vkCreateInstance");
+-   if (!create) goto fail;
+-   VkApplicationInfo app={.sType=VK_STRUCTURE_TYPE_APPLICATION_INFO,.pApplicationName="gb-android-image-bridge",.apiVersion=VK_API_VERSION_1_1};
+-   VkInstanceCreateInfo ci={.sType=VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,.pApplicationInfo=&app};
+-   GB_VK("instance",create(&ci,NULL,&g->instance));
++   if (!g->allocate || !g->describe || !g->release) goto fail;
++   bool reused=gb_device_reuse(g);
++   if (!reused) {
++      if (!vkr_library_load(&g->library)) goto fail;
++      PFN_vkCreateInstance create=(PFN_vkCreateInstance)g->library.GetInstanceProcAddr(VK_NULL_HANDLE,"vkCreateInstance");
++      if (!create) goto fail;
++      VkApplicationInfo app={.sType=VK_STRUCTURE_TYPE_APPLICATION_INFO,.pApplicationName="gb-android-image-bridge",.apiVersion=VK_API_VERSION_1_1};
++      VkInstanceCreateInfo ci={.sType=VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,.pApplicationInfo=&app};
++      GB_VK("instance",create(&ci,NULL,&g->instance));
++   }
+    GB_I(DestroyInstance);GB_I(GetDeviceProcAddr);GB_I(EnumeratePhysicalDevices);GB_I(GetPhysicalDeviceProperties);
+    GB_I(GetPhysicalDeviceMemoryProperties);GB_I(GetPhysicalDeviceQueueFamilyProperties);GB_I(GetPhysicalDeviceImageFormatProperties2);GB_I(GetPhysicalDeviceFormatProperties2);GB_I(CreateDevice);
+-   uint32_t count=0;GB_VK("physical_count",g->EnumeratePhysicalDevices(g->instance,&count,NULL));if (count!=1) goto fail;
+-   GB_VK("physical",g->EnumeratePhysicalDevices(g->instance,&count,&g->physical));
+-   VkPhysicalDeviceProperties physical;g->GetPhysicalDeviceProperties(g->physical,&physical);
+-   if (physical.deviceType!=VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU && physical.deviceType!=VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) goto fail;
+-   count=0;g->GetPhysicalDeviceQueueFamilyProperties(g->physical,&count,NULL);if (!count || count>32) goto fail;
+-   VkQueueFamilyProperties queues[32];g->GetPhysicalDeviceQueueFamilyProperties(g->physical,&count,queues);g->family=count;
+-   for (uint32_t i=0;i<count;i++) if (queues[i].queueCount && (queues[i].queueFlags&VK_QUEUE_GRAPHICS_BIT)) {g->family=i;break;}
+-   if (g->family>=count) goto fail;
+-   float priority=1;VkDeviceQueueCreateInfo qi={.sType=VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,.queueFamilyIndex=g->family,.queueCount=1,.pQueuePriorities=&priority};
+-   const char *extensions[]={VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME,VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME,VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME,VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME,VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME};
+-   VkDeviceCreateInfo di={.sType=VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,.queueCreateInfoCount=1,.pQueueCreateInfos=&qi,.enabledExtensionCount=5,.ppEnabledExtensionNames=extensions};
+-   GB_VK("device",g->CreateDevice(g->physical,&di,NULL,&g->device));
++   if (!reused) {
++      uint32_t count=0;GB_VK("physical_count",g->EnumeratePhysicalDevices(g->instance,&count,NULL));if (count!=1) goto fail;
++      GB_VK("physical",g->EnumeratePhysicalDevices(g->instance,&count,&g->physical));
++      VkPhysicalDeviceProperties physical;g->GetPhysicalDeviceProperties(g->physical,&physical);
++      if (physical.deviceType!=VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU && physical.deviceType!=VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) goto fail;
++      count=0;g->GetPhysicalDeviceQueueFamilyProperties(g->physical,&count,NULL);if (!count || count>32) goto fail;
++      VkQueueFamilyProperties queues[32];g->GetPhysicalDeviceQueueFamilyProperties(g->physical,&count,queues);g->family=count;
++      for (uint32_t i=0;i<count;i++) if (queues[i].queueCount && (queues[i].queueFlags&VK_QUEUE_GRAPHICS_BIT)) {g->family=i;break;}
++      if (g->family>=count) goto fail;
++      float priority=1;VkDeviceQueueCreateInfo qi={.sType=VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,.queueFamilyIndex=g->family,.queueCount=1,.pQueuePriorities=&priority};
++      const char *extensions[]={VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME,VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME,VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME,VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME,VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME};
++      VkDeviceCreateInfo di={.sType=VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,.queueCreateInfoCount=1,.pQueueCreateInfos=&qi,.enabledExtensionCount=5,.ppEnabledExtensionNames=extensions};
++      GB_VK("device",g->CreateDevice(g->physical,&di,NULL,&g->device));
++   }
+    GB_D(DestroyDevice);GB_D(GetDeviceQueue);GB_D(CreateImage);GB_D(DestroyImage);GB_D(GetImageMemoryRequirements);GB_D(GetImageSubresourceLayout);
+    GB_D(GetMemoryFdPropertiesKHR);GB_D(AllocateMemory);GB_D(FreeMemory);GB_D(BindImageMemory);GB_D(GetAndroidHardwareBufferPropertiesANDROID);
+    GB_D(CreateCommandPool);GB_D(DestroyCommandPool);GB_D(AllocateCommandBuffers);GB_D(ResetCommandBuffer);GB_D(BeginCommandBuffer);GB_D(EndCommandBuffer);
+@@ -519,34 +602,30 @@
+    gb_image_log("create_failed",EINVAL,w,h);gb_android_image_destroy(g);errno=exhausted?EAGAIN:EINVAL;return NULL;
+ }
+ 
+-/* Wait for the producer's last write. The GL owner blocks for at most two
+- * seconds once; until the producer catches up again, later calls only probe. */
++/* Never wait on a producer in the compositor. A bounded EINTR retry also
++ * prevents a signal storm from pinning the GL owner inside a poll loop. */
++#define GB_IMAGE_WAIT_NS 4000000ull
+ static bool gb_image_producer_ready(struct gb_android_image *g)
+ {
+    struct dma_buf_export_sync_file sync={.flags=DMA_BUF_SYNC_READ,.fd=-1};
+-   int sync_result;
+-   do sync_result=ioctl(g->sync_fd,DMA_BUF_IOCTL_EXPORT_SYNC_FILE,&sync);
+-   while (sync_result && errno==EINTR);
+-   if (sync_result || sync.fd<0) {
+-      gb_image_diag_failure("refresh_sync_failed","sync_export",sync_result?errno:0,false,g->width,g->height);
++   int result;
++   unsigned attempts=0;
++   do result=ioctl(g->sync_fd,DMA_BUF_IOCTL_EXPORT_SYNC_FILE,&sync);
++   while (result && errno==EINTR && ++attempts<8);
++   if (result || sync.fd<0) {
++      gb_image_diag_failure("refresh_sync_failed","sync_export",result?errno:0,false,g->width,g->height);
+       return false;
+    }
+-   struct pollfd poll_fd={.fd=sync.fd,.events=POLLIN};
+-   struct timespec now;clock_gettime(CLOCK_MONOTONIC,&now);
+-   int64_t deadline=(int64_t)now.tv_sec*1000+now.tv_nsec/1000000+(g->producer_late?0:2000);
+-   int ready;
+-   for (;;) {
+-      clock_gettime(CLOCK_MONOTONIC,&now);
+-      int64_t left=deadline-((int64_t)now.tv_sec*1000+now.tv_nsec/1000000);
+-      ready=poll(&poll_fd,1,left>0?(int)left:0);
+-      if (ready>=0 || errno!=EINTR) break;
+-   }
++   struct pollfd pfd={.fd=sync.fd,.events=POLLIN};
++   attempts=0;
++   do result=poll(&pfd,1,0);
++   while (result<0 && errno==EINTR && ++attempts<8);
+    close(sync.fd);
+-   bool ok=ready==1 && (poll_fd.revents&POLLIN) && !(poll_fd.revents&(POLLERR|POLLNVAL));
+-   if (!ok && !g->producer_late)
+-      gb_image_diag_failure("refresh_sync_failed","poll_ready",ready,false,g->width,g->height);
+-   g->producer_late=!ok;
+-   return ok;
++   bool ready=result==1 && (pfd.revents&POLLIN) && !(pfd.revents&(POLLERR|POLLNVAL));
++   if (!ready && !g->producer_late)
++      gb_image_diag_failure("refresh_sync_failed","poll_ready",result,false,g->width,g->height);
++   g->producer_late=!ready;
++   return ready;
+ }
+ 
+ /* Vulkan failure without a submission in flight: running out of memory leaves
+@@ -562,7 +641,12 @@
+ {
+    if (!g) return false;
+    VkResult result;const char *stage;
+-   if (g->pending && gb_image_retired(g,&result)) gb_image_settle(g,result);
++   if (g->pending && gb_image_retired(g,&result)) {
++      gb_image_settle(g,result);
++      /* Consume the completed frame before scheduling another copy. Otherwise
++       * a GPU taking longer than the wait budget could starve every draw. */
++      if (!g->failed) {gb_image_diag_increment(&gb_image_diag.refresh_ok);return true;}
++   }
+    if (g->failed || g->pending) {gb_image_diag_increment(&gb_image_diag.refresh_skipped);return false;}
+    if (!gb_image_producer_ready(g)) {gb_image_diag_increment(&gb_image_diag.refresh_failed);return g->copied;}
+    if (g->copied) {
+@@ -595,7 +679,7 @@
+    g->pending=true;
+    if (g->diagnostic_counted && !g->diagnostic_pending) {g->diagnostic_pending=true;atomic_fetch_add(&gb_image_diag.pending,1);}
+    if (result!=VK_SUCCESS) {stage="submit";goto vulkan_failed;}
+-   VkResult waited=g->WaitForFences(g->device,1,&g->fence,VK_TRUE,2000000000ull);
++   VkResult waited=g->WaitForFences(g->device,1,&g->fence,VK_TRUE,GB_IMAGE_WAIT_NS);
+    if (!gb_image_retired(g,&result)) {
+       /* Still running, for example across a suspend. The next call looks again. */
+       gb_image_diag_failure("refresh_deferred","wait",waited,true,g->width,g->height);
+@@ -619,6 +703,9 @@
+  * compositor types it; the image behind it may arrive later or never. */
+ struct gb_android_bridge {
+    struct gb_android_image *image;
++   struct gb_android_image *retiring;
++   int64_t retry_ms;
++   bool reported;
+    int fd; /* kept only while a later import can still succeed, else -1 */
+    bool tried;
+    unsigned epoch; /* gb_image_epoch at the last refused attempt */
+@@ -626,26 +713,88 @@
+    uint64_t modifier;
+ };
+ 
++/* The existing state stream may already have hit its 32-line cap. Report
++ * terminal decisions separately, once per buffer, even after that stream
++ * fills. This is host evidence, not a fabricated guest protocol response. */
++static atomic_uint gb_refusal_reports;
++static void gb_report_refusal(struct gb_android_bridge *b, const char *stage)
++{
++   unsigned n = atomic_load(&gb_refusal_reports);
++   do {
++      if (n >= 16 || b->reported)
++         return;
++   } while (!atomic_compare_exchange_weak(&gb_refusal_reports, &n, n + 1));
++   b->reported = true;
++   vrend_printf("GB-ANDROID-IMAGE-REFUSED:{\"schema_version\":1,\"event\":\"permanent_refusal\","
++                "\"stage\":\"%s\",\"width\":%u,\"height\":%u}\n", stage, b->width, b->height);
++}
++
+ /* This buffer will never be readable. Drop everything that costs budget. */
+-static void gb_android_bridge_refuse(struct gb_android_bridge *b)
++static void gb_android_bridge_release(struct gb_android_bridge *b)
+ {
+    if (b->fd>=0) close(b->fd);
+    b->fd=-1;
+    gb_android_image_destroy(b->image);b->image=NULL;
+-}
+-
+-/* Import on first use. After a refusal for lack of room, try again only when
+- * some other image was freed, so a full budget costs no driver work per draw. */
++   gb_android_image_destroy(b->retiring);b->retiring=NULL;
++}
++
++static void gb_android_bridge_refuse(struct gb_android_bridge *b)
++{
++   gb_report_refusal(b, "egl_or_texture");
++   gb_android_bridge_release(b);
++}
++
++/* A lost GL context does not retire a Vulkan submission. Keep the *same*
++ * owned dma-buf, without a second dup that could fail under fd pressure.
++ * A pending reader must release FOREIGN ownership before another import. */
++static void gb_android_bridge_invalidate(struct gb_android_bridge *b)
++{
++   gb_devices_flush();
++   b->tried=false;
++   if (!b->image) return; /* deferred or permanently refused */
++   struct gb_android_image *old=b->image;
++   old->copied=false; /* never recycle across a lost share group */
++   b->image=NULL;
++   b->fd=old->sync_fd;
++   old->sync_fd=-1;
++   VkResult status;
++   if (old->pending && !gb_image_retired(old,&status))
++      b->retiring=old;
++   else
++      gb_android_image_destroy(old);
++}
++
++static int64_t gb_retry_time_ms(void)
++{
++   struct timespec now;
++   if (clock_gettime(CLOCK_MONOTONIC,&now)) return -1;
++   return (int64_t)now.tv_sec*1000+now.tv_nsec/1000000;
++}
++
++/* A release wakes a deferred buffer immediately. External memory pressure
++ * may subside without changing our epoch, so allow one timed retry too. */
+ static bool gb_android_bridge_admit(struct gb_android_bridge *b)
+ {
+    if (b->image) return true;
+    if (b->fd<0) return false;
++   if (b->retiring) {
++      VkResult status;
++      if (!gb_image_retired(b->retiring,&status)) return false;
++      gb_android_image_destroy(b->retiring);
++      b->retiring=NULL;
++   }
+    gb_android_image_reap();
+-   if (b->tried && b->epoch==atomic_load(&gb_image_epoch)) return false;
++   int64_t now=gb_retry_time_ms();
++   if (b->tried && b->epoch==atomic_load(&gb_image_epoch) &&
++       now>=0 && now<b->retry_ms) return false;
+    b->image=gb_android_image_create(b->width,b->height,b->fourcc,b->modifier,b->planes,b->fd,b->stride,b->offset);
+    bool retry=!b->image && errno==EAGAIN;
+    b->tried=true;b->epoch=atomic_load(&gb_image_epoch);
+-   if (!retry) {close(b->fd);b->fd=-1;}
++   if (retry) b->retry_ms=gb_retry_time_ms()+250;
++   else {
++      if (!b->image) gb_report_refusal(b,"admit");
++      close(b->fd);b->fd=-1;
++   }
+    return b->image!=NULL;
+ }
+ 
+@@ -657,14 +806,14 @@
+    if (!b) return NULL;
+    *b=(struct gb_android_bridge){.fd=fcntl(fd,F_DUPFD_CLOEXEC,3),.width=w,.height=h,
+       .fourcc=fourcc,.planes=planes,.stride=stride,.offset=offset,.modifier=modifier};
+-   if (b->fd<0) gb_image_log("bridge_dup",errno,w,h);
++   if (b->fd<0) gb_report_refusal(b,"bridge_dup");
+    return b;
+ }
+ 
+ static void gb_android_bridge_close(struct gb_android_bridge *b)
+ {
+    if (!b) return;
+-   gb_android_bridge_refuse(b);
++   gb_android_bridge_release(b);
+    free(b);
+ }
+ #undef GB_I
+--- a/src/mesa/util/list.h
++++ b/src/mesa/util/list.h
+@@ -173,11 +173,16 @@
+ /**
+  * Cast from a pointer to a member of a struct back to the containing struct.
+  *
+- * 'sample' MUST be initialized, or else the result is undefined!
++ * The iterators below pass a NULL sample on the first iteration. Use
++ * the type of the expression without evaluating that pointer.
+  */
+-#define list_container_of(ptr, sample, member)				\
+-    (void *)((char *)(ptr)						\
+-	     - ((char *)&(sample)->member - (char *)(sample)))
++#if defined(__GNUC__) || defined(__clang__)
++#define list_container_of(ptr, sample, member) \
++   ((void *)((char *)(ptr) - offsetof(__typeof__(*(sample)), member)))
++#else
++#define list_container_of(ptr, sample, member) \
++   ((void *)((char *)(ptr) - ((char *)&(sample)->member - (char *)(sample))))
++#endif
+ 
+ #define list_first_entry(ptr, type, member) \
+         LIST_ENTRY(type, (ptr)->next, member)
+--- a/src/vrend_blitter.c
++++ b/src/vrend_blitter.c
+@@ -446,7 +446,8 @@
+ #else
+    id = (GLuint)(shader_id);
+ #endif
+-   glDeleteProgram(id);
++   if (vrend_blit_ctx.initialised)
++      glDeleteProgram(id);
+ }
+ 
+ 
+@@ -904,11 +905,18 @@
+    glBindTexture(src_res->target, 0);
+ }
+ 
++void vrend_blitter_abandon(void)
++{
++   /* A lost group's program ids have no meaning in the replacement. */
++   vrend_blit_ctx.initialised = false;
++   vrend_blitter_fini();
++}
++
+ void vrend_blitter_fini(void)
+ {
+-   vrend_blit_ctx.initialised = false;
+-   vrend_clicbs->destroy_gl_context(vrend_blit_ctx.gl_context);
+    if (vrend_blit_ctx.blit_programs)
+       util_hash_table_destroy(vrend_blit_ctx.blit_programs);
++   if (vrend_blit_ctx.gl_context)
++      vrend_clicbs->destroy_gl_context(vrend_blit_ctx.gl_context);
+    memset(&vrend_blit_ctx, 0, sizeof(vrend_blit_ctx));
+ }
+--- a/src/vrend_blitter.h
++++ b/src/vrend_blitter.h
+@@ -186,6 +186,7 @@
+                             struct vrend_resource *src_res,
+                             struct vrend_resource *dst_res,
+                             const struct vrend_blit_info *info);
++void vrend_blitter_abandon(void);
+ void vrend_blitter_fini(void);
+ 
+ #endif
+--- a/src/vrend_decode.c
++++ b/src/vrend_decode.c
+@@ -1909,9 +1909,11 @@
+    bool bret;
+    int ret;
+ 
+-   bret = vrend_hw_switch_context(gdctx->grctx, true);
+-   if (bret == false)
+-      return EINVAL;
++   bret = vrend_prepare_context(gdctx->grctx);
++   if (!bret) {
++      if (!vrend_context_lost()) return EINVAL;
++      if (!vrend_recover_context(gdctx->grctx)) return EAGAIN;
++   }
+ 
+    const uint32_t *typed_buf = (const uint32_t *)buffer;
+    const uint32_t buf_total = (uint32_t)(size / sizeof(uint32_t));
+@@ -1941,8 +1943,14 @@
+       TRACE_SCOPE_SLOW(vrend_get_comand_name(cmd));
+ 
+       ret = decode_table[cmd](gdctx->grctx, buf, len);
+-      if (!vrend_check_no_error(gdctx->grctx) && !ret)
++      bool clean=vrend_check_no_error(gdctx->grctx);
++      if (vrend_context_lost()) {
++         /* The driver may already have executed this command. Never replay
++          * arbitrary guest commands or convert malformed input to success. */
++         if (!vrend_recover_context(gdctx->grctx)) return ret ? ret : EAGAIN;
++      } else if (!clean && !ret) {
+          ret = EINVAL;
++      }
+       /* A bridged client buffer had nothing safe to read. Skip this command and
+        * keep the ones for every other surface. */
+       if (ret == EAGAIN)
+--- a/src/vrend_object.c
++++ b/src/vrend_object.c
+@@ -37,12 +37,6 @@
+ {
+    obj_types[type].unref = cb;
+ }
+-
+-struct vrend_object {
+-   enum virgl_object_type type;
+-   uint32_t handle;
+-   void *data;
+-};
+ 
+ static void free_object(void *value)
+ {
+--- a/src/vrend_object.h
++++ b/src/vrend_object.h
+@@ -29,6 +29,12 @@
+ 
+ struct vrend_resource;
+ 
++struct vrend_object {
++   enum virgl_object_type type;
++   uint32_t handle;
++   void *data;
++};
++
+ struct util_hash_table *vrend_object_init_ctx_table(void);
+ void vrend_object_fini_ctx_table(struct util_hash_table *ctx_hash);
+ 
+--- a/src/vrend_renderer.c
++++ b/src/vrend_renderer.c
+@@ -34,6 +34,7 @@
+ #include "pipe/p_defines.h"
+ #include "pipe/p_state.h"
+ #include "util/u_inlines.h"
++#include "util/u_hash_table.h"
+ #include "util/u_memory.h"
+ #include "util/u_dual_blend.h"
+ 
+@@ -318,6 +319,9 @@
+ };
+ 
+ struct global_renderer_state {
++   struct list_head gb_resources, gb_contexts;
++   bool gb_rebuilding, gb_unsupported;
++   size_t gb_upload_bytes;
+    struct vrend_context *ctx0;
+    struct vrend_context *current_ctx;
+    struct vrend_context *current_hw_ctx;
+@@ -627,6 +631,8 @@
+ #define VREND_PROGRAM_NQUEUE_MASK (VREND_PROGRAM_NQUEUES - 1)
+ 
+ struct vrend_sub_context {
++   struct list_head gb_live;
++   virgl_gl_context gb_candidate;
+    struct list_head head;
+ 
+    virgl_gl_context gl_context;
+@@ -844,14 +850,23 @@
+    glGetIntegerv(GL_TEXTURE_BINDING_2D,&bound);
+    glBindTexture(GL_TEXTURE_2D,res->id);
+    /* Errors left over from earlier commands do not concern this import. */
+-   for (unsigned i=0;i<16 && glGetError()!=GL_NO_ERROR;i++) {}
++   for (unsigned i=0;i<16;i++) {
++      GLenum stale=glGetError();
++      if (stale==GL_NO_ERROR) break;
++      if (stale==GL_CONTEXT_LOST) {
++         virgl_egl_mark_lost(egl);
++         virgl_egl_image_destroy(egl,image);
++         return false;
++      }
++   }
+    glEGLImageTargetTexture2DOES(GL_TEXTURE_2D,(GLeglImageOES)image);
+    GLenum error=glGetError();
+    glBindTexture(GL_TEXTURE_2D,bound);
+    if (error!=GL_NO_ERROR) {
+       gb_android_renderer_failure("texture_import_failed",res->id,(int)error,true,true);
+       virgl_egl_image_destroy(egl,image);
+-      virgl_egl_android_bridge_refuse(res->gb_android_image);
++      if (error==GL_CONTEXT_LOST) virgl_egl_mark_lost(egl);
++      else virgl_egl_android_bridge_refuse(res->gb_android_image);
+       return false;
+    }
+    res->egl_image=image;
+@@ -889,20 +904,20 @@
+ static int gb_android_shader_reads(struct vrend_context *ctx, bool *active)
+ {
+    if (!ctx->sub) return EINVAL;
+-   struct vrend_resource *seen[4];unsigned n=0;
++   struct vrend_resource *seen[PIPE_SHADER_TYPES * PIPE_MAX_SHADER_SAMPLER_VIEWS];
++   unsigned n=0;
+    for (unsigned stage=0;stage<PIPE_SHADER_TYPES;stage++) {
+       for (unsigned i=0;i<PIPE_MAX_SHADER_IMAGES;i++) {
+          struct vrend_resource *res=ctx->sub->image_views[stage][i].texture;
+          if (res && res->gb_android_image) {vrend_report_context_error(ctx,VIRGL_ERROR_CTX_ILLEGAL_RESOURCE,res->id);return EROFS;}
+       }
+-      if (ctx->sub->views[stage].num_views>PIPE_MAX_SHADER_SAMPLER_VIEWS) return EINVAL;
+-      for (unsigned i=0;i<ctx->sub->views[stage].num_views;i++) {
++      if ((unsigned)ctx->sub->views[stage].num_views>PIPE_MAX_SHADER_SAMPLER_VIEWS) return EINVAL;
++      for (int i=0;i<ctx->sub->views[stage].num_views;i++) {
+          struct vrend_sampler_view *view=ctx->sub->views[stage].views[i];
+          struct vrend_resource *res=view?view->texture:NULL;
+          if (!res || !res->gb_android_image) continue;
+          bool duplicate=false;for (unsigned j=0;j<n;j++) if (seen[j]==res) duplicate=true;
+          if (duplicate) continue;
+-         if (n==4) return EIO;
+          if (gb_android_resource_read(ctx,res)) return EAGAIN;
+          seen[n++]=res;*active=true;
+       }
+@@ -1263,7 +1278,8 @@
+ {
+    struct vrend_surface *old_surf = *ptr;
+ 
+-   if (pipe_reference(&(*ptr)->reference, &surf->reference))
++   if (pipe_reference(*ptr ? &(*ptr)->reference : NULL,
++                      surf ? &surf->reference : NULL))
+       vrend_destroy_surface(old_surf);
+    *ptr = surf;
+ }
+@@ -1281,7 +1297,8 @@
+ {
+    struct vrend_sampler_view *old_view = *ptr;
+ 
+-   if (pipe_reference(&(*ptr)->reference, &view->reference))
++   if (pipe_reference(*ptr ? &(*ptr)->reference : NULL,
++                      view ? &view->reference : NULL))
+       vrend_destroy_sampler_view(old_view);
+    *ptr = view;
+ }
+@@ -1297,7 +1314,8 @@
+ {
+    struct vrend_so_target *old_target = *ptr;
+ 
+-   if (pipe_reference(&(*ptr)->reference, &target->reference))
++   if (pipe_reference(*ptr ? &(*ptr)->reference : NULL,
++                      target ? &target->reference : NULL))
+       vrend_destroy_so_target(old_target);
+    *ptr = target;
+ }
+@@ -1401,7 +1419,8 @@
+ {
+    struct vrend_shader_selector *old_shader = *ptr;
+ 
+-   if (pipe_reference(&(*ptr)->reference, &shader->reference))
++   if (pipe_reference(*ptr ? &(*ptr)->reference : NULL,
++                      shader ? &shader->reference : NULL))
+       vrend_destroy_shader_selector(old_shader);
+    *ptr = shader;
+ }
+@@ -2248,14 +2267,14 @@
+    if (ent->ref_context && ent->ref_context->prog == ent)
+       ent->ref_context->prog = NULL;
+ 
+-   if (ent->ubo_sysval_buffer_id != -1) {
+-       glDeleteBuffers(1, (GLuint *) &ent->ubo_sysval_buffer_id);
+-   }
+-
+-   if (ent->is_pipeline)
+-       glDeleteProgramPipelines(1, &ent->id.pipeline);
+-   else
+-       glDeleteProgram(ent->id.program);
++   if (!vrend_state.gb_rebuilding) {
++      if (ent->ubo_sysval_buffer_id != -1)
++         glDeleteBuffers(1, (GLuint *)&ent->ubo_sysval_buffer_id);
++      if (ent->is_pipeline)
++         glDeleteProgramPipelines(1, &ent->id.pipeline);
++      else
++         glDeleteProgram(ent->id.program);
++   }
+ 
+    list_del(&ent->head);
+ 
+@@ -2524,18 +2543,9 @@
+    }
+ }
+ 
+-int vrend_create_sampler_state(struct vrend_context *ctx,
+-                               uint32_t handle,
+-                               struct pipe_sampler_state *templ)
+-{
+-   struct vrend_sampler_state *state = CALLOC_STRUCT(vrend_sampler_state);
+-   int ret_handle;
+-
+-   if (!state)
+-      return ENOMEM;
+-
+-   state->base = *templ;
+-
++static void vrend_init_sampler(struct vrend_context *ctx, struct vrend_sampler_state *state)
++{
++   struct pipe_sampler_state *templ = &state->base;
+    if (has_feature(feat_samplers)) {
+       glGenSamplers(2, state->ids);
+ 
+@@ -2570,6 +2580,21 @@
+                                 i == 0 ? GL_SKIP_DECODE_EXT : GL_DECODE_EXT);
+       }
+    }
++}
++
++int vrend_create_sampler_state(struct vrend_context *ctx,
++                               uint32_t handle,
++                               struct pipe_sampler_state *templ)
++{
++   struct vrend_sampler_state *state = CALLOC_STRUCT(vrend_sampler_state);
++   int ret_handle;
++
++   if (!state)
++      return ENOMEM;
++
++   state->base = *templ;
++
++   vrend_init_sampler(ctx, state);
+    ret_handle = vrend_renderer_object_insert(ctx, state, handle,
+                                              VIRGL_OBJECT_SAMPLER_STATE);
+    if (!ret_handle) {
+@@ -3269,6 +3294,30 @@
+          signed_mask |= (1 << i); \
+    }
+ 
++static void vrend_init_vertex_elements(struct vrend_vertex_element_array *v)
++{
++   if (has_feature(feat_gles31_vertex_attrib_binding)) {
++      glGenVertexArrays(1, &v->id);
++      glBindVertexArray(v->id);
++      for (unsigned i = 0; i < v->count; i++) {
++         struct vrend_vertex_element *ve = &v->elements[i];
++         GLint size = !vrend_state.use_gles && (v->zyxw_bitmask & (1 << i)) ? GL_BGRA : ve->nr_chan;
++
++         if (util_format_is_pure_integer(ve->base.src_format)) {
++            UPDATE_INT_SIGN_MASK(ve->base.src_format, i,
++                                 v->signed_int_bitmask,
++                                 v->unsigned_int_bitmask);
++            glVertexAttribIFormat(i, size, ve->type, ve->base.src_offset);
++         }
++         else
++            glVertexAttribFormat(i, size, ve->type, ve->norm, ve->base.src_offset);
++         glVertexAttribBinding(i, ve->base.vertex_buffer_index);
++         glVertexBindingDivisor(i, ve->base.instance_divisor);
++         glEnableVertexAttribArray(i);
++      }
++   }
++}
++
+ int vrend_create_vertex_elements_state(struct vrend_context *ctx,
+                                        uint32_t handle,
+                                        unsigned num_elements,
+@@ -3359,26 +3408,7 @@
+          v->zyxw_bitmask |= 1 << i;
+    }
+ 
+-   if (has_feature(feat_gles31_vertex_attrib_binding)) {
+-      glGenVertexArrays(1, &v->id);
+-      glBindVertexArray(v->id);
+-      for (i = 0; i < num_elements; i++) {
+-         struct vrend_vertex_element *ve = &v->elements[i];
+-         GLint size = !vrend_state.use_gles && (v->zyxw_bitmask & (1 << i)) ? GL_BGRA : ve->nr_chan;
+-
+-         if (util_format_is_pure_integer(ve->base.src_format)) {
+-            UPDATE_INT_SIGN_MASK(ve->base.src_format, i,
+-                                 v->signed_int_bitmask,
+-                                 v->unsigned_int_bitmask);
+-            glVertexAttribIFormat(i, size, ve->type, ve->base.src_offset);
+-         }
+-         else
+-            glVertexAttribFormat(i, size, ve->type, ve->norm, ve->base.src_offset);
+-         glVertexAttribBinding(i, ve->base.vertex_buffer_index);
+-         glVertexBindingDivisor(i, ve->base.instance_divisor);
+-         glEnableVertexAttribArray(i);
+-      }
+-   }
++   vrend_init_vertex_elements(v);
+    ret_handle = vrend_renderer_object_insert(ctx, v, handle,
+                                              VIRGL_OBJECT_VERTEX_ELEMENTS);
+    if (!ret_handle) {
+@@ -7063,6 +7093,12 @@
+    struct virgl_gl_ctx_param ctx_params;
+ 
+    ctx_params.shared = true;
++#ifdef HAVE_EPOXY_EGL_H
++   /* Native EGL fences are display objects. The sync thread needs no
++    * GL share group and must not pin the discarded compositor resources. */
++   if (virgl_egl_recovery_enabled(egl) && virgl_egl_supports_fences(egl))
++      ctx_params.shared = false;
++#endif
+    ctx_params.major_ver = vrend_state.gl_major_ver;
+    ctx_params.minor_ver = vrend_state.gl_minor_ver;
+ 
+@@ -7126,6 +7162,7 @@
+ {
+    struct vrend_resource *res = (struct vrend_resource *)pres;
+ 
++   res->gb_restore_iov = false;
+    res->iov = iov;
+    res->num_iovs = iov_count;
+ 
+@@ -7145,6 +7182,7 @@
+             res->ptr, res->base.width0);
+    }
+ 
++   res->gb_restore_iov = false;
+    res->iov = NULL;
+    res->num_iovs = 0;
+ }
+@@ -7179,11 +7217,19 @@
+ {
+    GLenum err;
+ 
++   if (vrend_context_lost())
++      return false; /* a failed EGL bind may have left no GL dispatch */
+    err = glGetError();
+    if (err == GL_NO_ERROR)
+       return true;
+ 
+    while (err != GL_NO_ERROR) {
++#ifdef HAVE_EPOXY_EGL_H
++      if (err == GL_CONTEXT_LOST) {
++         virgl_egl_mark_lost(egl);
++         return false; /* the reset error may be sticky */
++      }
++#endif
+ #ifdef CHECK_GL_ERRORS
+       vrend_report_context_error(ctx, VIRGL_ERROR_CTX_UNKNOWN, err);
+ #else
+@@ -7343,6 +7389,10 @@
+    list_inithead(&vrend_state.waiting_query_list);
+    atomic_store(&vrend_state.has_waiting_queries, false);
+ 
++   list_inithead(&vrend_state.gb_resources);
++   list_inithead(&vrend_state.gb_contexts);
++   vrend_state.gb_rebuilding = vrend_state.gb_unsupported = false;
++   vrend_state.gb_upload_bytes = 0;
+    /* create 0 context */
+    vrend_state.ctx0 = vrend_create_context(0, strlen("HOST"), "HOST");
+ 
+@@ -7406,6 +7456,7 @@
+ {
+    struct vrend_streamout_object *obj, *tmp;
+ 
++   list_del(&sub->gb_live);
+    vrend_clicbs->make_current(sub->gl_context);
+ 
+    if (sub->fb_id)
+@@ -7568,7 +7619,10 @@
+    vrend_renderer_create_sub_ctx(grctx, 0);
+    vrend_renderer_set_sub_ctx(grctx, 0);
+ 
+-   grctx->shader_cfg.glsl_version = vrender_get_glsl_version();
++   /* No GL dispatch is available between a lost bind and the rebuild. */
++   grctx->shader_cfg.glsl_version = vrend_context_lost() ?
++      (vrend_state.ctx0 ? vrend_state.ctx0->shader_cfg.glsl_version : 0) :
++      vrender_get_glsl_version();
+ 
+    if (!grctx->ctx_id)
+       grctx->fence_retire = vrend_clicbs->ctx0_fence_retire;
+@@ -8264,11 +8318,18 @@
+       return NULL;
+    }
+ 
++   list_addtail(&gr->gb_live, &vrend_state.gb_resources);
+    return &gr->base;
+ }
+ 
+ void vrend_renderer_resource_destroy(struct vrend_resource *res)
+ {
++   if (res->gb_live.next)
++      list_del(&res->gb_live);
++   if (res->gb_upload) {
++      vrend_state.gb_upload_bytes -= res->base.width0;
++      free(res->gb_upload);
++   }
+    if (has_bit(res->storage_bits, VREND_STORAGE_GL_TEXTURE)) {
+       glDeleteTextures(1, &res->id);
+    } else if (has_bit(res->storage_bits, VREND_STORAGE_GL_BUFFER)) {
+@@ -8592,6 +8653,32 @@
+                             res->ptr + info->box->x, info->box->width);
+       return 0;
+    }
++
++#ifdef HAVE_EPOXY_EGL_H
++   if (virgl_egl_recovery_enabled(egl) && !vrend_state.gb_rebuilding) {
++      /* Bounded copies of small guest uploads only. Never assume the guest
++       * iov contains inline vertex data, or shadow dma-buf pixels. */
++      const struct pipe_box *box = info->box;
++      uint32_t size = res->base.width0;
++      if ((res->storage_bits & VREND_STORAGE_GL_BUFFER) && size <= 256 * 1024 &&
++          (res->base.bind & (VIRGL_BIND_VERTEX_BUFFER | VIRGL_BIND_INDEX_BUFFER |
++                             VIRGL_BIND_CONSTANT_BUFFER)) &&
++          box->x >= 0 && box->width > 0 && (uint64_t)box->x + box->width <= size) {
++         if (!res->gb_upload && vrend_state.gb_upload_bytes + size <= 4 * 1024 * 1024) {
++            res->gb_upload = calloc(1, size);
++            if (res->gb_upload) vrend_state.gb_upload_bytes += size;
++         }
++         if (res->gb_upload)
++            vrend_read_from_iovec(iov, num_iovs, info->offset,
++                                  (char *)res->gb_upload + box->x, box->width);
++      } else if (res->base.target == PIPE_TEXTURE_2D && !res->gb_android_image) {
++         res->gb_restore_iov = iov == res->iov && !info->offset && !info->stride &&
++            !info->layer_stride && !info->level && !box->x && !box->y && !box->z &&
++            (uint32_t)box->width == size && (uint32_t)box->height == res->base.height0 &&
++            box->depth == 1;
++      }
++   }
++#endif
+ 
+    if (has_bit(res->storage_bits, VREND_STORAGE_GL_BUFFER)) {
+       GLuint map_flags = GL_MAP_INVALIDATE_RANGE_BIT | GL_MAP_WRITE_BIT;
+@@ -10783,9 +10870,338 @@
+                 !LIST_IS_EMPTY(&vrend_state.waiting_query_list));
+ }
+ 
++/* Only the renderer owner touches the live lists. Never free Vulkan storage
++ * here unless the bridge has independent evidence that the GPU is finished. */
++bool vrend_context_lost(void)
++{
++#ifdef HAVE_EPOXY_EGL_H
++   return virgl_egl_context_lost(egl);
++#else
++   return false;
++#endif
++}
++
++#ifdef HAVE_EPOXY_EGL_H
++static void gb_release_images(void)
++{
++   struct vrend_resource *res;
++   LIST_FOR_EACH_ENTRY(res, &vrend_state.gb_resources, gb_live) {
++      if (!res->gb_android_image)
++         continue;
++      if (res->egl_image) {
++         virgl_egl_image_destroy(egl, res->egl_image);
++         res->egl_image = NULL;
++      }
++      virgl_egl_android_bridge_invalidate(res->gb_android_image);
++   }
++}
++
++/* Preflight before publishing names. Unsupported external ownership, queries,
++ * texture aliases and live GLsync handles cannot migrate across share groups.
++ * Never "restore" an alias by silently changing which pixels it exposes. */
++static enum pipe_error gb_check_object(UNUSED void *key, void *value, UNUSED void *data)
++{
++   struct vrend_object *obj = value;
++   if (obj->type == VIRGL_OBJECT_QUERY || obj->type == VIRGL_OBJECT_MSAA_SURFACE)
++      return PIPE_ERROR_BAD_INPUT;
++   if (obj->type == VIRGL_OBJECT_SAMPLER_VIEW) {
++      struct vrend_sampler_view *v = obj->data;
++      if (v->id != v->texture->id)
++         return PIPE_ERROR_BAD_INPUT;
++   } else if (obj->type == VIRGL_OBJECT_SURFACE) {
++      struct vrend_surface *s = obj->data;
++      if (s->id != s->texture->id)
++         return PIPE_ERROR_BAD_INPUT;
++   }
++   return PIPE_OK;
++}
++
++static bool gb_can_rebuild(void)
++{
++   struct vrend_resource *res;
++   struct vrend_sub_context *sub;
++   if (!vrend_state.use_egl_fence &&
++       (vrend_state.sync_thread || !LIST_IS_EMPTY(&vrend_state.fence_list)))
++      return false;
++   LIST_FOR_EACH_ENTRY(res, &vrend_state.gb_resources, gb_live) {
++      if (res->gbm_bo || res->tbo_tex_id || res->rbo_id ||
++          (res->storage_bits & VREND_STORAGE_GL_MEMOBJ) ||
++          (res->egl_image && !res->gb_android_image) || res->buffer_storage_flags)
++         return false;
++   }
++   LIST_FOR_EACH_ENTRY(sub, &vrend_state.gb_contexts, gb_live) {
++      if (!LIST_IS_EMPTY(&sub->streamout_list) || sub->cond_render_q_id ||
++          util_hash_table_foreach(sub->object_hash, gb_check_object, NULL) != PIPE_OK)
++         return false;
++      /* Deleted names may still have bound references. */
++      for (unsigned i = 0; i < PIPE_SHADER_TYPES; i++) {
++         if (sub->images_used_mask[i])
++            return false;
++         for (unsigned j = 0; j < PIPE_MAX_SHADER_SAMPLER_VIEWS; j++) {
++            struct vrend_sampler_view *v = sub->views[i].views[j];
++            if (v && v->id != v->texture->id)
++               return false;
++         }
++      }
++      for (unsigned i = 0; i < PIPE_MAX_COLOR_BUFS; i++)
++         if (sub->surf[i] && sub->surf[i]->id != sub->surf[i]->texture->id)
++            return false;
++      if (sub->zsurf && sub->zsurf->id != sub->zsurf->texture->id)
++         return false;
++   }
++   return true;
++}
++
++static void gb_reset_shader(struct vrend_shader_selector *sel)
++{
++   for (struct vrend_shader *s = sel ? sel->current : NULL; s; s = s->next_variant) {
++      /* Keep the validated GLSL and keys. The next draw recompiles and links. */
++      s->id = s->program_id = s->last_pipeline_id = 0;
++      s->is_compiled = s->is_linked = false;
++   }
++}
++
++static enum pipe_error gb_reset_object(UNUSED void *key, void *value, void *data)
++{
++   struct vrend_object *obj = value;
++   switch (obj->type) {
++   case VIRGL_OBJECT_SURFACE: {
++      struct vrend_surface *s = obj->data;
++      s->id = s->texture->id;
++      break;
++   }
++   case VIRGL_OBJECT_SAMPLER_VIEW: {
++      struct vrend_sampler_view *v = obj->data;
++      v->id = v->texture->id;
++      break;
++   }
++   case VIRGL_OBJECT_SHADER:
++      gb_reset_shader(obj->data);
++      break;
++   case VIRGL_OBJECT_SAMPLER_STATE:
++      vrend_init_sampler(data, obj->data);
++      break;
++   case VIRGL_OBJECT_VERTEX_ELEMENTS:
++      vrend_init_vertex_elements(obj->data);
++      break;
++   default:
++      break;
++   }
++   return PIPE_OK;
++}
++
++static bool gb_reset_resource(struct vrend_resource *res)
++{
++   if (res->storage_bits & VREND_STORAGE_GL_BUFFER) {
++      vrend_create_buffer(res, res->base.width0, 0);
++      if (res->gb_upload) {
++         glBindBuffer(res->target, res->id);
++         glBufferSubData(res->target, 0, res->base.width0, res->gb_upload);
++         glBindBuffer(res->target, 0);
++      }
++   } else if (res->storage_bits & VREND_STORAGE_GL_TEXTURE) {
++      if (vrend_resource_alloc_texture(res, res->base.format, NULL))
++         return false;
++      /* Re-read only a validated, entire, tightly packed guest upload.
++       * Never CPU-map a client dma-buf. GPU-only targets need a redraw. */
++      if (res->gb_restore_iov && res->iov && !res->gb_android_image) {
++         struct pipe_box box = {.width = res->base.width0, .height = res->base.height0, .depth = 1};
++         struct vrend_transfer_info info = {.box = &box};
++         if (!check_transfer_bounds(res, &info) ||
++             !check_iov_bounds(res, &info, res->iov, res->num_iovs) ||
++             vrend_renderer_transfer_write_iov(vrend_state.ctx0, res, res->iov, res->num_iovs, &info))
++            return false;
++      }
++   }
++   return glGetError() == GL_NO_ERROR;
++}
++
++static bool gb_restore_sub(struct vrend_sub_context *sub)
++{
++   struct vrend_context *ctx = sub->parent;
++   if (vrend_clicbs->make_current(sub->gl_context))
++      return false;
++   if (has_feature(feat_debug_cb)) {
++      glDebugMessageCallback(vrend_debug_cb, NULL);
++      glEnable(GL_DEBUG_OUTPUT);
++      glDisable(GL_DEBUG_OUTPUT_SYNCHRONOUS);
++   }
++   if (!has_feature(feat_gles31_vertex_attrib_binding)) {
++      glGenVertexArrays(1, &sub->vaoid);
++      glBindVertexArray(sub->vaoid);
++   }
++   sub->enabled_attribs_bitmask = 0;
++   sub->draw_indirect_buffer = sub->draw_indirect_params_buffer = 0;
++   sub->current_program_id = sub->current_pipeline_id = 0;
++   memset(sub->prog_ids, 0, sizeof(sub->prog_ids));
++   memset(&sub->hw_rs_state, 0, sizeof(sub->hw_rs_state));
++   memset(&sub->hw_blend_state, 0, sizeof(sub->hw_blend_state));
++   sub->depth_test_enabled = sub->alpha_test_enabled = sub->stencil_test_enabled = false;
++   sub->framebuffer_srgb_enabled = false;
++   if (util_hash_table_foreach(sub->object_hash, gb_reset_object, ctx) != PIPE_OK)
++      return false;
++   if (sub->ve && has_feature(feat_gles31_vertex_attrib_binding))
++      glBindVertexArray(sub->ve->id);
++   for (unsigned i = 0; i < PIPE_SHADER_TYPES; i++) {
++      gb_reset_shader(sub->shaders[i]);
++      memset(sub->views[i].old_ids, 0, sizeof(sub->views[i].old_ids));
++      for (unsigned j = 0; j < PIPE_MAX_SHADER_SAMPLER_VIEWS; j++) {
++         struct vrend_sampler_view *v = sub->views[i].views[j];
++         if (v) v->id = v->texture->id;
++      }
++      sub->sampler_views_dirty[i] = ~0u;
++      sub->const_bufs_dirty[i] = sub->const_bufs_used_mask[i];
++      sub->const_dirty[i] = true;
++   }
++   sub->shader_dirty = sub->cs_shader_dirty = sub->vbo_dirty = true;
++   sub->image_state_dirty = sub->blend_state_dirty = sub->stencil_state_dirty = true;
++   sub->viewport_state_dirty = sub->scissor_state_dirty = sub->viewport_state_initialized | 1u;
++
++   glGenFramebuffers(1, &sub->fb_id);
++   glBindFramebuffer(GL_FRAMEBUFFER, sub->fb_id);
++   glGenFramebuffers(2, sub->blit_fb_ids);
++   for (unsigned i = 0; i < PIPE_MAX_COLOR_BUFS; i++) {
++      sub->hw_blend_state.rt[i].colormask = 0xf;
++      if (sub->surf[i]) sub->surf[i]->id = sub->surf[i]->texture->id;
++      if ((int)i < sub->nr_cbufs) vrend_hw_set_color_surface(sub, i);
++   }
++   struct vrend_sub_context *saved = ctx->sub;
++   ctx->sub = sub;
++   if (sub->zsurf) {
++      sub->zsurf->id = sub->zsurf->texture->id;
++      vrend_hw_set_zsurf_texture(ctx);
++   }
++   if (sub->nr_cbufs || sub->zsurf) vrend_hw_emit_framebuffer_state(sub);
++   vrend_hw_emit_dsa(ctx);
++   vrend_hw_emit_rs(ctx);
++   ctx->sub = saved;
++   return glGetError() == GL_NO_ERROR && virgl_egl_context_alive(egl, sub->gl_context);
++}
++
++/* GB_RECOVERY_GROUP_BEGIN
++ * Validate a new unshared root, then all of its children, before replacing
++ * a single context. A transient wake failure leaves the next submit free
++ * to retry. Never bind an old GLuint in a newly created namespace. */
++static bool gb_bind_candidate(struct vrend_sub_context *sub, bool shared)
++{
++   struct virgl_gl_ctx_param params = {
++      .shared = shared,
++      .major_ver = vrend_state.gl_major_ver,
++      .minor_ver = vrend_state.gl_minor_ver,
++   };
++   sub->gb_candidate = vrend_clicbs->create_gl_context(0, &params);
++   return sub->gb_candidate && !vrend_clicbs->make_current(sub->gb_candidate) &&
++          virgl_egl_context_alive(egl, sub->gb_candidate);
++}
++
++static bool gb_recreate_group(struct vrend_sub_context *root)
++{
++   struct vrend_sub_context *sub;
++   if (!gb_bind_candidate(root, false))
++      goto rollback;
++   LIST_FOR_EACH_ENTRY(sub, &vrend_state.gb_contexts, gb_live) {
++      if (sub != root && !gb_bind_candidate(sub, true))
++         goto rollback;
++   }
++   if (vrend_clicbs->make_current(root->gb_candidate))
++      goto rollback;
++
++   LIST_FOR_EACH_ENTRY(sub, &vrend_state.gb_contexts, gb_live) {
++      if (sub->gl_context)
++         vrend_clicbs->destroy_gl_context(sub->gl_context);
++      sub->gl_context = sub->gb_candidate;
++      sub->gb_candidate = NULL;
++   }
++   return true;
++
++rollback:
++   vrend_clicbs->make_current(NULL);
++   LIST_FOR_EACH_ENTRY(sub, &vrend_state.gb_contexts, gb_live) {
++      if (sub->gb_candidate)
++         vrend_clicbs->destroy_gl_context(sub->gb_candidate);
++      sub->gb_candidate = NULL;
++   }
++   return false;
++}
++/* GB_RECOVERY_GROUP_END */
++#endif
++
++bool vrend_recover_context(struct vrend_context *ctx)
++{
++#ifdef HAVE_EPOXY_EGL_H
++   if (!vrend_context_lost() || !ctx || !ctx->sub || ctx->in_error ||
++       !vrend_state.ctx0 || !vrend_state.ctx0->sub0)
++      return false;
++   vrend_state.current_ctx = vrend_state.current_hw_ctx = NULL;
++   gb_release_images();
++   if (!vrend_state.gb_rebuilding && !gb_can_rebuild()) {
++      if (!vrend_state.gb_unsupported)
++         vrend_printf("GB-ANDROID-IMAGE-RECOVERY: unsupported_live_state\n");
++      vrend_state.gb_unsupported = true;
++      return false;
++   }
++   if (!gb_recreate_group(vrend_state.ctx0->sub0))
++      return false;
++
++   /* Old GL objects belong to the discarded group. Drop CPU bookkeeping
++    * without issuing glDelete* on recycled names. Skip the alias preflight
++    * if a partial rebuild itself failed and needs another fresh group. */
++   vrend_state.gb_rebuilding = true;
++   vrend_blitter_abandon();
++   struct vrend_sub_context *sub;
++   LIST_FOR_EACH_ENTRY(sub, &vrend_state.gb_contexts, gb_live) {
++      vrend_free_programs(sub);
++      sub->prog = NULL;
++      sub->current_program_id = sub->current_pipeline_id = 0;
++   }
++   struct vrend_resource *res;
++   LIST_FOR_EACH_ENTRY(res, &vrend_state.gb_resources, gb_live)
++      if (!gb_reset_resource(res))
++         return false;
++   LIST_FOR_EACH_ENTRY(sub, &vrend_state.gb_contexts, gb_live)
++      if (!gb_restore_sub(sub))
++         return false;
++   if (vrend_clicbs->make_current(ctx->sub->gl_context) ||
++       !virgl_egl_context_alive(egl, ctx->sub->gl_context))
++      return false;
++
++   ctx->ctx_switch_pending = false;
++   vrend_state.current_ctx = vrend_state.current_hw_ctx = ctx;
++   vrend_state.gb_rebuilding = vrend_state.gb_unsupported = false;
++   virgl_egl_recovery_complete(egl);
++   return true;
++#else
++   (void)ctx;
++   return false;
++#endif
++}
++
++/* Probe once per submit, including cached contexts. An unbound, otherwise
++ * healthy context can simply be rebound after a surface lifecycle change. */
++bool vrend_prepare_context(struct vrend_context *ctx)
++{
++   if (!vrend_hw_switch_context(ctx, true))
++      return false;
++#ifdef HAVE_EPOXY_EGL_H
++   if (virgl_egl_recovery_enabled(egl)) {
++      if (!ctx->sub)
++         return false;
++      virgl_gl_context expected = ctx->sub->gl_context;
++      if (virgl_egl_get_current_context(egl) != expected &&
++          vrend_clicbs->make_current(expected))
++         return false;
++      if (!virgl_egl_context_alive(egl, expected)) {
++         virgl_egl_mark_lost(egl);
++         return false;
++      }
++   }
++#endif
++   return true;
++}
++
+ bool vrend_hw_switch_context(struct vrend_context *ctx, bool now)
+ {
+-   if (!ctx)
++   if (!ctx || vrend_context_lost())
+       return false;
+ 
+    if (ctx == vrend_state.current_ctx && ctx->ctx_switch_pending == false)
+@@ -10798,6 +11214,8 @@
+    ctx->ctx_switch_pending = true;
+    if (now == true) {
+       vrend_finish_context_switch(ctx);
++      if (ctx->ctx_switch_pending)
++         return false;
+    }
+    vrend_state.current_ctx = ctx;
+    return true;
+@@ -10812,9 +11230,12 @@
+    if (vrend_state.current_hw_ctx == ctx)
+       return;
+ 
++   if (vrend_clicbs->make_current(ctx->sub->gl_context)) {
++      vrend_state.current_hw_ctx = vrend_state.current_ctx = NULL;
++      ctx->ctx_switch_pending = true;
++      return;
++   }
+    vrend_state.current_hw_ctx = ctx;
+-
+-   vrend_clicbs->make_current(ctx->sub->gl_context);
+ }
+ 
+ void
+@@ -11981,8 +12402,15 @@
+    /* We don't want to deal with stale error states that the caller might not
+     * have cleaned up propperly, so read the error state until we are okay.
+     */
+-   while ((err = glGetError()) != GL_NO_ERROR)
++   while ((err = glGetError()) != GL_NO_ERROR) {
++#ifdef HAVE_EPOXY_EGL_H
++      if (err == GL_CONTEXT_LOST) {
++         virgl_egl_mark_lost(egl);
++         return;
++      }
++#endif
+       vrend_printf("%s: Entering with stale GL error: %d\n", __func__, err);
++   }
+ 
+    if (vrend_state.use_gles) {
+       gles_ver = epoxy_gl_version();
+@@ -12227,10 +12655,17 @@
+    ctx_params.minor_ver = vrend_state.gl_minor_ver;
+    sub->gl_context = vrend_clicbs->create_gl_context(0, &ctx_params);
+    sub->parent = ctx;
+-   vrend_clicbs->make_current(sub->gl_context);
++   /* Preserve a CREATE_SUB_CTX command even when the first bind loses
++    * the display. Finish only the CPU records, then let the decoder
++    * restore this child with the rest before decoding the next command. */
++   bool bound = sub->gl_context && !vrend_clicbs->make_current(sub->gl_context);
++#ifdef HAVE_EPOXY_EGL_H
++   if (!bound)
++      virgl_egl_mark_lost(egl);
++#endif
+ 
+    /* enable if vrend_renderer_init function has done it as well */
+-   if (has_feature(feat_debug_cb)) {
++   if (bound && has_feature(feat_debug_cb)) {
+       glDebugMessageCallback(vrend_debug_cb, NULL);
+       glEnable(GL_DEBUG_OUTPUT);
+       glDisable(GL_DEBUG_OUTPUT_SYNCHRONOUS);
+@@ -12248,14 +12683,15 @@
+       sub->hw_blend_state.rt[i].colormask = 0xf;
+    }
+ 
+-   if (!has_feature(feat_gles31_vertex_attrib_binding)) {
+-      glGenVertexArrays(1, &sub->vaoid);
+-      glBindVertexArray(sub->vaoid);
+-   }
+-
+-   glGenFramebuffers(1, &sub->fb_id);
+-   glBindFramebuffer(GL_FRAMEBUFFER, sub->fb_id);
+-   glGenFramebuffers(2, sub->blit_fb_ids);
++   if (bound) {
++      if (!has_feature(feat_gles31_vertex_attrib_binding)) {
++         glGenVertexArrays(1, &sub->vaoid);
++         glBindVertexArray(sub->vaoid);
++      }
++      glGenFramebuffers(1, &sub->fb_id);
++      glBindFramebuffer(GL_FRAMEBUFFER, sub->fb_id);
++      glGenFramebuffers(2, sub->blit_fb_ids);
++   }
+ 
+    for (int i = 0; i < VREND_PROGRAM_NQUEUES; ++i)
+       list_inithead(&sub->gl_programs[i]);
+@@ -12269,6 +12705,7 @@
+ 
+    ctx->sub = sub;
+    list_add(&sub->head, &ctx->sub_ctxs);
++   list_addtail(&sub->gb_live, &vrend_state.gb_contexts);
+    if (sub_ctx_id == 0)
+       ctx->sub0 = sub;
+ 
+@@ -12529,6 +12966,7 @@
+          return ret;
+       }
+ 
++      list_addtail(&gr->gb_live, &vrend_state.gb_resources);
+       /* Import now if there is room; otherwise the first read tries again. */
+       if (gr->gb_android_image) gb_android_resource_read(ctx,gr);
+ 
+--- a/src/vrend_renderer.h
++++ b/src/vrend_renderer.h
+@@ -89,6 +89,9 @@
+    void *gbm_bo, *egl_image;
+    /* Opt-in read-only Android image bridge. */
+    void *gb_android_image;
++   struct list_head gb_live;
++   void *gb_upload; /* bounded ordinary vertex/index/constant buffer shadow */
++   bool gb_restore_iov;
+ 
+    void *aux_plane_egl_image[VIRGL_GBM_MAX_PLANES];
+ 
+@@ -134,6 +137,9 @@
+ #define VREND_USE_VIDEO          (1 << 3)
+ 
+ bool vrend_check_no_error(struct vrend_context *ctx);
++bool vrend_prepare_context(struct vrend_context *ctx);
++bool vrend_context_lost(void);
++bool vrend_recover_context(struct vrend_context *ctx);
+ 
+ const struct virgl_resource_pipe_callbacks *
+ vrend_renderer_get_pipe_callbacks(void);
+@@ -436,7 +442,8 @@
+ {
+    struct vrend_resource *old_tex = *ptr;
+ 
+-   if (pipe_reference(&(*ptr)->base.reference, &tex->base.reference))
++   if (pipe_reference(old_tex ? &old_tex->base.reference : NULL,
++                      tex ? &tex->base.reference : NULL))
+       vrend_renderer_resource_destroy(old_tex);
+    *ptr = tex;
+ }
+--- a/src/vrend_winsys.c
++++ b/src/vrend_winsys.c
+@@ -169,10 +169,9 @@
+    int ret = -1;
+ #ifdef HAVE_EPOXY_EGL_H
+    if (use_context == CONTEXT_EGL) {
+-      ret = virgl_egl_make_context_current(egl, ctx);
+-      if (ret)
+-         vrend_printf("%s: Error switching context: %s\n",
+-                      __func__, virgl_egl_error_string(eglGetError()));
++      /* EGL errors are consumed by the winsys that can classify context
++       * loss. Let the GL owner retry instead of asserting in debug builds. */
++      return virgl_egl_make_context_current(egl, ctx);
+    }
+ #endif
+ #ifdef HAVE_EPOXY_GLX_H
+--- a/src/vrend_winsys_egl.c
++++ b/src/vrend_winsys_egl.c
+@@ -35,6 +35,7 @@
+ #include <fcntl.h>
+ #include <poll.h>
+ #include <stdbool.h>
++#include <stdatomic.h>
+ #include <unistd.h>
+ 
+ #include "util/u_memory.h"
+@@ -79,6 +80,10 @@
+    uint32_t extension_bits;
+    EGLSyncKHR signaled_fence;
+    bool different_gpu;
++   bool gb_recovery;
++   atomic_bool gb_lost;
++   GLenum (*gb_reset_status)(void);
++   PFNEGLDESTROYIMAGEKHRPROC gb_destroy_image;
+ };
+ 
+ static bool virgl_egl_has_extension_in_string(const char *haystack, const char *needle)
+@@ -376,8 +381,18 @@
+    if (!egl->egl_ctx)
+       goto fail;
+ 
+-   eglMakeCurrent(egl->egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE,
+-                  egl->egl_ctx);
++   if (!eglMakeCurrent(egl->egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, egl->egl_ctx)) {
++      eglDestroyContext(egl->egl_display, egl->egl_ctx);
++      goto fail;
++   }
++   atomic_init(&egl->gb_lost,false);
++   egl->gb_recovery=gles && surfaceless && virgl_egl_android_bridge_required(egl);
++   /* An EGL_CONTEXT_LOST rebind can leave no display current. Resolve the
++    * extension now, while libepoxy has a known-good dispatch context. */
++   if (egl->gb_recovery)
++      egl->gb_destroy_image=(PFNEGLDESTROYIMAGEKHRPROC)eglGetProcAddress("eglDestroyImageKHR");
++   if (egl->gb_recovery && epoxy_has_gl_extension("GL_KHR_robustness"))
++      egl->gb_reset_status=(GLenum (*)(void))eglGetProcAddress("glGetGraphicsResetStatusKHR");
+ 
+    if (gles && virgl_egl_supports_fences(egl)) {
+       egl->signaled_fence = eglCreateSyncKHR(egl->egl_display,
+@@ -459,12 +474,52 @@
+    eglDestroyContext(egl->egl_display, egl_ctx);
+ }
+ 
++/* GB_RECOVERY_EGL_BEGIN
++ * Only the internal Android EGL winsys owns these contexts. External EGL and
++ * GLX users retain control of their own reset policy. Do not use pointer
++ * equality alone as a health check: the driver can leave a dead ctx current.
++ */
++bool virgl_egl_recovery_enabled(struct virgl_egl *egl)
++{
++   return egl && egl->gb_recovery;
++}
++
++bool virgl_egl_context_lost(struct virgl_egl *egl)
++{
++   return virgl_egl_recovery_enabled(egl) && atomic_load(&egl->gb_lost);
++}
++
++void virgl_egl_mark_lost(struct virgl_egl *egl)
++{
++   if (virgl_egl_recovery_enabled(egl) && !atomic_exchange(&egl->gb_lost,true))
++      vrend_printf("GB-ANDROID-IMAGE-RECOVERY: context_lost\n");
++}
++
++bool virgl_egl_context_alive(struct virgl_egl *egl, virgl_renderer_gl_context ctx)
++{
++   if (!ctx || eglGetCurrentContext()!=(EGLContext)ctx || !glGetString(GL_VERSION))
++      return false;
++   return !egl->gb_reset_status || egl->gb_reset_status()==GL_NO_ERROR;
++}
++
++void virgl_egl_recovery_complete(struct virgl_egl *egl)
++{
++   atomic_store(&egl->gb_lost,false);
++   vrend_printf("GB-ANDROID-IMAGE-RECOVERY: context_recreated\n");
++}
++/* GB_RECOVERY_EGL_END */
++
+ int virgl_egl_make_context_current(struct virgl_egl *egl, virgl_renderer_gl_context virglctx)
+ {
+    EGLContext egl_ctx = (EGLContext)virglctx;
+ 
+-   return eglMakeCurrent(egl->egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE,
+-                         egl_ctx) ? 0 : -1;
++   if (eglMakeCurrent(egl->egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, egl_ctx))
++      return 0;
++   EGLint error=eglGetError(); /* consume exactly once, before any further EGL call */
++   if (egl_ctx && (error==EGL_CONTEXT_LOST || error==EGL_BAD_CONTEXT))
++      virgl_egl_mark_lost(egl);
++   vrend_printf("eglMakeCurrent failed: %s\n",virgl_egl_error_string(error));
++   return -1;
+ }
+ 
+ virgl_renderer_gl_context virgl_egl_get_current_context(UNUSED struct virgl_egl *egl)
+@@ -681,12 +736,24 @@
+    EGLImageKHR created=EGL_NO_IMAGE_KHR;
+    if (native) created=eglCreateImageKHR(egl->egl_display,EGL_NO_CONTEXT,EGL_NATIVE_BUFFER_ANDROID,native(b->image->ahb),attrs);
+    if (created==EGL_NO_IMAGE_KHR) {
+-      gb_image_log("native_egl_image",native?eglGetError():ENOTSUP,b->width,b->height);
+-      gb_android_bridge_refuse(b);return false;
++      EGLint error=native?eglGetError():ENOTSUP;
++      gb_image_log("native_egl_image",error,b->width,b->height);
++      if (error==EGL_CONTEXT_LOST || error==EGL_BAD_CONTEXT) virgl_egl_mark_lost(egl);
++      else if (error!=EGL_BAD_ALLOC) gb_android_bridge_refuse(b);
++      return false;
+    }
+    *image=created;return true;
+ #else
+    (void)egl;(void)bridge;(void)image;return false;
++#endif
++}
++
++void virgl_egl_android_bridge_invalidate(void *bridge)
++{
++#if defined(__ANDROID__) && defined(__aarch64__) && defined(ENABLE_VULKAN_DLOAD)
++   gb_android_bridge_invalidate(bridge);
++#else
++   (void)bridge;
+ #endif
+ }
+ 
+@@ -710,7 +777,10 @@
+ 
+ void virgl_egl_image_destroy(struct virgl_egl *egl, void *image)
+ {
+-   eglDestroyImageKHR(egl->egl_display, image);
++   if (egl->gb_destroy_image)
++      egl->gb_destroy_image(egl->egl_display, image);
++   else
++      eglDestroyImageKHR(egl->egl_display, image);
+ }
+ 
+ #ifdef ENABLE_MINIGBM_ALLOCATION
+--- a/src/vrend_winsys_egl.h
++++ b/src/vrend_winsys_egl.h
+@@ -67,6 +67,12 @@
+                                   const int *plane_fds,
+                                   const uint32_t *plane_strides,
+                                   const uint32_t *plane_offsets);
++bool virgl_egl_recovery_enabled(struct virgl_egl *egl);
++bool virgl_egl_context_lost(struct virgl_egl *egl);
++void virgl_egl_mark_lost(struct virgl_egl *egl);
++bool virgl_egl_context_alive(struct virgl_egl *egl, virgl_renderer_gl_context ctx);
++void virgl_egl_recovery_complete(struct virgl_egl *egl);
++void virgl_egl_android_bridge_invalidate(void *bridge);
+ bool virgl_egl_android_bridge_required(struct virgl_egl *egl);
+ void *virgl_egl_android_bridge_open(uint32_t width, uint32_t height,
+    uint32_t format, uint64_t modifier, uint32_t planes, int fd,

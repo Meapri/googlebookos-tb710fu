@@ -1,0 +1,273 @@
+--- a/cube.c
++++ b/cube.c
+@@ -49,6 +49,7 @@
+ #include <unistd.h>
+ #include <errno.h>
+ #include <dlfcn.h>
++#include <time.h>
+ #include "wayland_loader.h"
+ #endif
+ 
+@@ -425,11 +426,81 @@
+     const char *selection = getenv("GB_VKCUBE_OWNED_SOAK_V1");
+     return selection && !strcmp(selection, "owned-soak-v1");
+ }
++/* GB_RAPID_HELPERS_BEGIN
++ * One request outstanding. Each one needs a NEW matching configure, a
++ * replacement swapchain and a successful present on that chain. */
++enum gb_rapid_action { GB_REFUSE = -1, GB_IDLE, GB_MAXIMIZE, GB_RESTORE, GB_PAUSE };
++struct gb_rapid_state {
++    unsigned issued, confirmed, configured, presents, after_resume, final_presents;
++    int32_t last_frame, sent_frame, paused_frame;
++    bool replaced, resumed;
++};
++static bool gb_owned_rapid_enabled(void) {
++    const char *s = getenv("GB_VKCUBE_OWNED_RAPID_RESUME_V1");
++    return s && !strcmp(s, "owned-rapid-resume-v1");
++}
++static bool gb_rapid_external(void) {
++    const char *s = getenv("GB_VKCUBE_HOST_WAKE_V1");
++    return s && !strcmp(s, "owned-stdin-v1");
++}
++static bool gb_rapid_matches(const struct gb_owned_resize_state *s, unsigned request) {
++    if (request & 1u)
++        return s->currently_maximized && (s->width != 640 || s->height != 480);
++    return !s->currently_maximized && s->width == 640 && s->height == 480;
++}
++static void gb_rapid_created(struct gb_rapid_state *r, const struct gb_owned_resize_state *s,
++                             bool old, int32_t width, int32_t height) {
++    r->final_presents = 0;
++    r->replaced = old && r->issued > r->confirmed && s->configure_count > r->configured &&
++                  gb_rapid_matches(s, r->issued) && s->width == width && s->height == height;
++}
++static bool gb_rapid_resume(struct gb_rapid_state *r, int64_t elapsed_ms) {
++    if (r->confirmed != 6 || r->issued != 6 || !r->paused_frame || r->resumed ||
++        elapsed_ms < 2000 || elapsed_ms > 180000) return false;
++    r->resumed = true;
++    return true;
++}
++static int gb_rapid_tick(struct gb_rapid_state *r, struct gb_owned_resize_state *s,
++                         int32_t frame, bool presented) {
++    if (frame < 1 || frame > 600 || frame != r->last_frame + 1 ||
++        (r->paused_frame && !r->resumed)) return GB_REFUSE;
++    r->last_frame = frame;
++    if (presented) {
++        r->presents++;
++        if (r->confirmed == 12) r->final_presents++;
++        if (r->resumed) r->after_resume++;
++    }
++    if (r->issued > r->confirmed) {
++        if (frame - r->sent_frame > 32) return GB_REFUSE;
++        if (!presented || !r->replaced || !gb_rapid_matches(s, r->issued)) return GB_IDLE;
++        r->confirmed++;
++    }
++    if (!presented || frame < 16 || frame - r->sent_frame < 8 || r->issued == 12)
++        return GB_IDLE;
++    if (!s->configure_count || !gb_rapid_matches(s, r->confirmed)) return GB_REFUSE;
++    if (r->confirmed == 6 && !r->resumed) {
++        r->paused_frame = frame;
++        return GB_PAUSE;
++    }
++    if (r->resumed && r->after_resume < 8) return GB_IDLE;
++    r->sent_frame = frame;
++    r->configured = s->configure_count;
++    r->replaced = false;
++    r->issued++;
++    /* Also selects the upstream 640x480 fallback for a 0x0 restore. */
++    s->request = r->issued & 1u ? GB_MAXIMIZE : GB_RESTORE;
++    return (int)s->request;
++}
++static bool gb_rapid_complete(const struct gb_rapid_state *r, const struct gb_owned_resize_state *s) {
++    return r->last_frame == 600 && r->issued == 12 && r->confirmed == 12 && r->resumed &&
++           r->after_resume >= 32 && r->final_presents >= 2 && gb_rapid_matches(s, 12);
++}
++/* GB_RAPID_HELPERS_END */
+ static bool gb_owned_window_enabled(void) {
+-    return gb_owned_resize_enabled() || gb_owned_fixed_enabled() || gb_owned_soak_enabled();
++    return gb_owned_resize_enabled() || gb_owned_fixed_enabled() || gb_owned_soak_enabled() || gb_owned_rapid_enabled();
+ }
+ static unsigned gb_owned_window_alarm_seconds(void) {
+-    return gb_owned_soak_enabled() ? 660u : 90u;
++    return gb_owned_rapid_enabled() ? 240u : gb_owned_soak_enabled() ? 660u : 90u;
+ }
+ static bool gb_owned_resize_extent(int32_t width, int32_t height) {
+     return width >= 32 && height >= 32 && width <= 3200 && height <= 2000 &&
+@@ -439,8 +510,11 @@
+     return (gb_owned_fixed_enabled() || gb_owned_soak_enabled()) ? width == 640 && height == 480 : gb_owned_resize_extent(width, height);
+ }
+ static bool gb_owned_window_arguments(bool wayland, int32_t width, int32_t height, int32_t frames) {
+-    if ((unsigned)gb_owned_resize_enabled() + (unsigned)gb_owned_fixed_enabled() + (unsigned)gb_owned_soak_enabled() > 1u) return false;
++    if ((unsigned)gb_owned_resize_enabled() + (unsigned)gb_owned_fixed_enabled() + (unsigned)gb_owned_soak_enabled() +
++        (unsigned)gb_owned_rapid_enabled() > 1u) return false;
+     if (!wayland || width != 640 || height != 480) return false;
++    if (gb_owned_rapid_enabled())
++        return frames == 600 && (!getenv("GB_VKCUBE_HOST_WAKE_V1") || gb_rapid_external());
+     if (gb_owned_soak_enabled()) return frames == 1000000;
+     return gb_owned_fixed_enabled() ? frames >= 2400 && frames <= 3600 : frames >= 2200 && frames <= 2400;
+ }
+@@ -506,8 +580,40 @@
+ }
+ /* GB_OWNED_RESIZE_HELPERS_END */
+ static void gb_owned_resize_refuse(const char *stage) {
+-    printf("%s:{\"schema_version\":1,\"status\":\"refused\",\"stage\":\"%s\",\"presentation_verified\":false}\n", gb_owned_soak_enabled() ? "GB_OWNED_SOAK" : gb_owned_fixed_enabled() ? "GB_OWNED_FIXED" : "GB_OWNED_RESIZE", stage);
++    printf("%s:{\"schema_version\":1,\"status\":\"refused\",\"stage\":\"%s\",\"presentation_verified\":false}\n", gb_owned_rapid_enabled() ? "GB_OWNED_RAPID" : gb_owned_soak_enabled() ? "GB_OWNED_SOAK" : gb_owned_fixed_enabled() ? "GB_OWNED_FIXED" : "GB_OWNED_RESIZE", stage);
+     fflush(stdout); exit(2);
++}
++/* BOOTTIME includes a kernel suspend when the guest clock exposes one. A
++ * render-loop pause or a host acknowledgement alone proves neither sleep
++ * depth nor display contents. No input devices or power controls in vkcube. */
++static int64_t gb_rapid_ms(clockid_t clock) {
++    struct timespec now;
++    if (clock_gettime(clock, &now)) gb_owned_resize_refuse("clock");
++    return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
++}
++static void gb_rapid_pause(struct gb_rapid_state *r) {
++    bool host = gb_rapid_external();
++    int64_t boot = gb_rapid_ms(CLOCK_BOOTTIME), running = gb_rapid_ms(CLOCK_MONOTONIC);
++    printf("GB_OWNED_RAPID_PAUSE:{\"frame\":%d,\"host_wake_required\":%s,\"presentation_verified\":false}\n",
++           r->paused_frame, host ? "true" : "false");
++    fflush(stdout);
++    if (host) {
++        /* The existing process watchdog bounds an interrupted/partial read. */
++        char reply[8];
++        if (!fgets(reply, sizeof(reply), stdin) || strcmp(reply, "resume\n"))
++            gb_owned_resize_refuse("missing_wake_ack");
++    } else {
++        struct timespec delay = {.tv_sec = 3};
++        while (nanosleep(&delay, &delay))
++            if (errno != EINTR) gb_owned_resize_refuse("pause_failed");
++    }
++    int64_t elapsed = gb_rapid_ms(CLOCK_BOOTTIME) - boot;
++    int64_t gap = elapsed - (gb_rapid_ms(CLOCK_MONOTONIC) - running);
++    if (!gb_rapid_resume(r, elapsed)) gb_owned_resize_refuse("pause_duration_or_order");
++    printf("GB_OWNED_RAPID_RESUME:{\"frame\":%d,\"elapsed_ms\":%" PRId64 ",\"guest_suspend_delta_ms\":%" PRId64
++           ",\"host_wake_ack\":%s,\"device_suspend_verified\":false,\"presentation_verified\":false}\n",
++           r->paused_frame, elapsed, gap, host ? "true" : "false");
++    fflush(stdout);
+ }
+ #endif
+ 
+@@ -548,6 +654,8 @@
+     struct wl_seat *seat;
+     struct wl_pointer *pointer;
+     struct wl_keyboard *keyboard;
++    struct gb_rapid_state gb_rapid;
++    bool gb_presented;
+     struct gb_owned_resize_state gb_owned_resize;
+ #endif
+ #if defined(VK_USE_PLATFORM_DIRECTFB_EXT)
+@@ -1441,6 +1549,13 @@
+     }
+ 
+     err = vkQueuePresentKHR(demo->present_queue, &present);
++#if defined(VK_USE_PLATFORM_WAYLAND_KHR)
++    if (gb_owned_rapid_enabled()) {
++        demo->gb_presented = err == VK_SUCCESS || err == VK_SUBOPTIMAL_KHR;
++        if (!demo->gb_presented && err != VK_ERROR_OUT_OF_DATE_KHR && err != VK_ERROR_SURFACE_LOST_KHR)
++            gb_owned_resize_refuse("present_failed");
++    }
++#endif
+     demo->frame_index += 1;
+     demo->frame_index %= FRAME_LAG;
+     demo->first_swapchain_frame = false;
+@@ -1654,9 +1769,16 @@
+         if (!gb_owned_resize_recreated(&demo->gb_owned_resize, oldSwapchain != VK_NULL_HANDLE,
+                 (int32_t)swapchainExtent.width, (int32_t)swapchainExtent.height, demo->swapchainImageCount))
+             gb_owned_resize_refuse("actual_image_or_recreation_budget");
++        if (gb_owned_rapid_enabled()) {
++            /* A SUBOPTIMAL present may immediately trigger demo_resize. A
++             * present on the old chain cannot validate its replacement. */
++            demo->gb_presented = false;
++            gb_rapid_created(&demo->gb_rapid, &demo->gb_owned_resize, oldSwapchain != VK_NULL_HANDLE,
++                             (int32_t)swapchainExtent.width, (int32_t)swapchainExtent.height);
++        }
+         printf("%s:{\"frame\":%d,\"request\":%u,\"width\":%u,\"height\":%u,\"images\":%u,\"old_swapchain_supplied\":%s,\"recreations\":%u}\n",
+-               gb_owned_soak_enabled() ? "GB_OWNED_SOAK_CREATE" : gb_owned_fixed_enabled() ? "GB_OWNED_FIXED_CREATE" : "GB_OWNED_RESIZE_CREATE",
+-               demo->curFrame, demo->gb_owned_resize.request, swapchainExtent.width, swapchainExtent.height,
++               gb_owned_rapid_enabled() ? "GB_OWNED_RAPID_CREATE" : gb_owned_soak_enabled() ? "GB_OWNED_SOAK_CREATE" : gb_owned_fixed_enabled() ? "GB_OWNED_FIXED_CREATE" : "GB_OWNED_RESIZE_CREATE",
++               demo->curFrame, gb_owned_rapid_enabled() ? demo->gb_rapid.issued : demo->gb_owned_resize.request, swapchainExtent.width, swapchainExtent.height,
+                demo->swapchainImageCount, oldSwapchain != VK_NULL_HANDLE ? "true" : "false", demo->gb_owned_resize.recreations);
+         fflush(stdout);
+     }
+@@ -3147,8 +3269,36 @@
+             // Pump events
+             wl_display_dispatch_pending(demo->wayland_display);
+ 
++            demo->gb_presented = false;
+             demo_draw(demo);
+             demo->curFrame++;
++            if (gb_owned_rapid_enabled()) {
++                struct gb_rapid_state *r = &demo->gb_rapid;
++                unsigned before = r->confirmed;
++                int action = gb_rapid_tick(r, &demo->gb_owned_resize, demo->curFrame, demo->gb_presented);
++                if (action == GB_REFUSE) gb_owned_resize_refuse("rapid_sequence_or_deadline");
++                if (r->confirmed != before) {
++                    printf("GB_OWNED_RAPID_CONFIRMED:{\"frame\":%d,\"request\":%u,\"width\":%d,\"height\":%d,\"old_swapchain_supplied\":true,\"presentation_verified\":false}\n",
++                           demo->curFrame, r->confirmed, demo->width, demo->height);
++                    fflush(stdout);
++                }
++                if (action == GB_PAUSE) {
++                    gb_rapid_pause(r);
++                } else if (action == GB_MAXIMIZE || action == GB_RESTORE) {
++                    if (action == GB_MAXIMIZE) xdg_toplevel_set_maximized(demo->xdg_toplevel);
++                    else xdg_toplevel_unset_maximized(demo->xdg_toplevel);
++                    printf("GB_OWNED_RAPID_REQUEST:{\"frame\":%d,\"request\":%u,\"maximize\":%s}\n",
++                           demo->curFrame, r->issued, action == GB_MAXIMIZE ? "true" : "false");
++                    fflush(stdout);
++                    if (wl_display_flush(demo->wayland_display) < 0 && errno != EAGAIN)
++                        gb_owned_resize_refuse("rapid_request_flush");
++                }
++                if (demo->gb_presented && (r->after_resume == 1 || r->after_resume == 32)) {
++                    printf("GB_OWNED_RAPID_SAMPLE:{\"frame\":%d,\"after_resume\":%u,\"presentation_verified\":false}\n",
++                           demo->curFrame, r->after_resume);
++                    fflush(stdout);
++                }
++            }
+             if (gb_owned_resize_enabled()) {
+                 int action = gb_owned_resize_action(&demo->gb_owned_resize, demo->curFrame);
+                 if (action < 0) gb_owned_resize_refuse("configure_or_recreation_frame_deadline");
+@@ -3176,6 +3326,14 @@
+             if (demo->frameCount != INT32_MAX && demo->curFrame == demo->frameCount) demo->quit = true;
+         }
+     }
++    if (gb_owned_rapid_enabled()) {
++        const struct gb_rapid_state *r = &demo->gb_rapid;
++        if (!gb_rapid_complete(r, &demo->gb_owned_resize))
++            gb_owned_resize_refuse("incomplete_rapid_resume");
++        printf("GB_OWNED_RAPID_COMPLETED:{\"schema_version\":1,\"requests\":%u,\"confirmed\":%u,\"presents\":%u,\"after_resume\":%u,\"device_suspend_verified\":false,\"presentation_verified\":false}\n",
++               r->issued, r->confirmed, r->presents, r->after_resume);
++        fflush(stdout);
++    }
+     if (gb_owned_resize_enabled()) {
+         if (!gb_owned_resize_completed(&demo->gb_owned_resize) || demo->gb_owned_resize.samples_emitted != 6)
+             gb_owned_resize_refuse("incomplete_resize_sequence_or_samples");
+@@ -3214,6 +3372,7 @@
+         if (states->size % sizeof(uint32_t) || states->size > 64 * sizeof(uint32_t))
+             gb_owned_resize_refuse("configure_state_array_budget");
+         wl_array_for_each(state, states) if (*state == XDG_TOPLEVEL_STATE_MAXIMIZED) maximized = true;
++        if (gb_owned_rapid_enabled()) demo->gb_rapid.replaced = false;
+         bool configured = gb_owned_fixed_enabled() || gb_owned_soak_enabled()
+             ? gb_owned_fixed_configure(&demo->gb_owned_resize, width, height, maximized)
+             : gb_owned_resize_configure(&demo->gb_owned_resize, width, height, maximized);
+@@ -3221,8 +3380,8 @@
+             gb_owned_resize_refuse("configure_extent_or_event_budget");
+         demo->width = demo->gb_owned_resize.width; demo->height = demo->gb_owned_resize.height;
+         printf("%s:{\"frame\":%d,\"request\":%u,\"raw_width\":%d,\"raw_height\":%d,\"width\":%d,\"height\":%d,\"maximized\":%s,\"configure_count\":%u}\n",
+-               gb_owned_soak_enabled() ? "GB_OWNED_SOAK_CONFIGURE" : gb_owned_fixed_enabled() ? "GB_OWNED_FIXED_CONFIGURE" : "GB_OWNED_RESIZE_CONFIGURE",
+-               demo->curFrame, demo->gb_owned_resize.request, width, height, demo->width, demo->height,
++               gb_owned_rapid_enabled() ? "GB_OWNED_RAPID_CONFIGURE" : gb_owned_soak_enabled() ? "GB_OWNED_SOAK_CONFIGURE" : gb_owned_fixed_enabled() ? "GB_OWNED_FIXED_CONFIGURE" : "GB_OWNED_RESIZE_CONFIGURE",
++               demo->curFrame, gb_owned_rapid_enabled() ? demo->gb_rapid.issued : demo->gb_owned_resize.request, width, height, demo->width, demo->height,
+                maximized ? "true" : "false", demo->gb_owned_resize.configure_count);
+         fflush(stdout); return;
+     }
+@@ -5080,6 +5239,10 @@
+                 demo->width, demo->height, demo->frameCount)) gb_owned_resize_refuse("explicit_wayland_and_bounded_run_required");
+         demo->gb_owned_resize.width = 640; demo->gb_owned_resize.height = 480;
+         alarm(gb_owned_window_alarm_seconds());
++        if (gb_owned_rapid_enabled()) {
++            puts("GB_OWNED_RAPID_LIMITS:{\"schema_version\":1,\"width\":640,\"height\":480,\"frame_limit\":600,\"alarm_seconds\":240,\"cycles\":6,\"presentation_verified\":false}");
++            fflush(stdout);
++        }
+         if (gb_owned_soak_enabled()) {
+             puts("GB_OWNED_SOAK_LIMITS:{\"schema_version\":1,\"width\":640,\"height\":480,\"frame_limit\":1000000,\"alarm_seconds\":660,\"planned_owner_stop_required\":true,\"presentation_verified\":false}");
+             fflush(stdout);

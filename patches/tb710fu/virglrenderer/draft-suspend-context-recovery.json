@@ -1,0 +1,111 @@
+{
+  "schema_version": 1,
+  "revision": 1,
+  "status": "draft",
+  "base_patch": "draft-import-refusal-containment.json",
+  "files": [
+    {
+      "path": "src/gb_android_image_bridge.h",
+      "sha256": "7dac2deaad759d7ca38e782106f0effb39d3d36d631b78b9488102c81c28e4d7",
+      "result_sha256": "3e900fb97dffab26c08bc766ae5e36ec9b8c2f7fb69b8bfc94805c4738c55cc3"
+    },
+    {
+      "path": "src/mesa/util/list.h",
+      "sha256": "b6419a41d754e4c65cfc0c176c5f80769fd9d0b58979c1d6d817f435f769d085",
+      "result_sha256": "5c2da5eaa13077b49dd73d163239972b9885c5a2d8ddfbf8f2f06285e46ed916"
+    },
+    {
+      "path": "src/vrend_blitter.c",
+      "sha256": "3c1bd45f14b5cb997397f9849824ce5cfe4d2379afbfd8ea989e1c97094c5e1c",
+      "result_sha256": "c7291f3640bfb5f1e094909a2d3bd5cdc98087ba46f9ff235c6f2bc4b2ab1ec7"
+    },
+    {
+      "path": "src/vrend_blitter.h",
+      "sha256": "eaa9aab3b0c8be0f09f7a43b98c0dc7ed2453be4fdc356e23caf9c8a9aba013e",
+      "result_sha256": "8560a3bca5e0502f494b7e65399cd410759d3faba76608fa2d3987be9e828b8e"
+    },
+    {
+      "path": "src/vrend_decode.c",
+      "sha256": "b90350f2620a53e4adb280db13e4ca7dd7cb0d360567bdef0ae06066a4135cab",
+      "result_sha256": "64c303d976e8acd43d03714faa32a6cac7eb831994901b21b5d224fd91c0747f"
+    },
+    {
+      "path": "src/vrend_object.c",
+      "sha256": "f24726ad0353d70385c2660d5deeac92297bd66ae5bfe7aa89837d6e421f2205",
+      "result_sha256": "5162be875893fc14318a798da792c5353fd14341aed4bd777db8477f62505825"
+    },
+    {
+      "path": "src/vrend_object.h",
+      "sha256": "6b672672540630e98f0a510be8c80d9a7388d4d785ca997450df2e873bc6104b",
+      "result_sha256": "4b6bc25bcee1b6c12759f85601dc6620a6445ae2b4cf2dd6b24a5d1ccca0ff49"
+    },
+    {
+      "path": "src/vrend_renderer.c",
+      "sha256": "95c4033f94564acea5eaf4abd4c18fca7d055402d0c3f4052a23f29d8ae0d596",
+      "result_sha256": "5ba562233418ca2decced1ac513f88469c9f3ee38f9b028dba0a38c5ead57879"
+    },
+    {
+      "path": "src/vrend_renderer.h",
+      "sha256": "3f5673b3be754f61e55d14b534751acd4ca06f2d445497757df86d17dd7c5ada",
+      "result_sha256": "4f80a6fd1edb0f2ac02a8ae81ea71b22be2542bd777767d168c90cb7ff8660ff"
+    },
+    {
+      "path": "src/vrend_winsys.c",
+      "sha256": "d4aa1506b51bd60b1497f1beb042523a96546cc92c034d51f40c29720982ba40",
+      "result_sha256": "6ebbd327bb85af9931f25e8e5d061f599e9a223e3fe403a2c11e6b9bae3a189f"
+    },
+    {
+      "path": "src/vrend_winsys_egl.c",
+      "sha256": "a72e6bcf032a2a008ce668cc6f78f6466131cfd8692ba24a61a6d982aa25b739",
+      "result_sha256": "ab62fca043670e677aa792abba1dd5c04a609b2c2ffd4f5cb4dd39ffe5dc6927"
+    },
+    {
+      "path": "src/vrend_winsys_egl.h",
+      "sha256": "40160fea498d0b71b2caa6c5cdf00d8d73209d5ca8bb37cb29ea438e50e49fe9",
+      "result_sha256": "408936d5a65642979a5a851cf8cd1cf6578fe0b9599b12c553e5a1c9b02c30a6"
+    }
+  ],
+  "patch_sha256": "60223f91607467256792363a424b943ff90f32bc70d5eff0627b9ba95b13614a",
+  "scope": "Recreate the Android EGL compositor share group after suspend, invalidate bridge images and re-import on demand",
+  "activation": "Existing GB_ANDROID_IMAGE_BRIDGE_V1=diagnostic-linear-v1, internal surfaceless GLES and no native dma-buf import",
+  "budget_changed": false,
+  "limitations": [
+    "Recovery covers the internal EGL bridge compositor. External memory owners, texture aliases, queries, stream output and live or threaded GLsync state can prevent a safe rebuild.",
+    "GPU-only content requires a redraw. Only bounded guest buffer uploads and complete, validated 2D guest transfers can be restored. The bridge never CPU-maps client pixels.",
+    "Pending Vulkan work keeps its charge and blocks re-import until retirement or device loss. The per-copy wait does not bound glFinish or other driver calls.",
+    "Permanent refusal is reported in a separate bounded host log. There is no guest import acknowledgement protocol."
+  ],
+  "host_validation": {
+    "environment": "macOS arm64 Clang and Debian 12 arm64 GCC, AddressSanitizer and UndefinedBehaviorSanitizer, Mesa llvmpipe and Android NDK 27.1 arm64 API 35",
+    "command": "python3 tests/virglrenderer_drafts/run_tests.py",
+    "full_command": "python3 tests/virglrenderer_drafts/run_tests.py --sanitize --d93 \"$SRC\" --cube-source \"$CUBE_ORIGINAL\" --llvmpipe",
+    "passed": [
+      "Reconstructed D93 from 718f00f8b0483112f804925cf51576a8cade8046. All 345 regular files in the build and test inputs matched the original D93 tree.",
+      "13 original lifecycle cases on drafts 1-3 and 21 on drafts 1-4",
+      "23 portable mock-GPU decoder scenarios, including the original six",
+      "14 full-decoder GLES readback scenes including loss during child context binding, repeated resets, failed recreation, late Vulkan work and native image creation failure",
+      "Venus linear layout proof, DMA-BUF and opaque FD export",
+      "All 72 Android.bp C objects compiled with platform headers, including all six changed C files with -Werror"
+    ],
+    "exact_apply_reverse_reapply": true,
+    "not_covered": "No Android shared-library link, installation, Adreno, gralloc, real native buffers, crosvm, guest OS, physical suspend or display verification. llvmpipe uses test Vulkan/AHB hooks and injected EGL faults.",
+    "local_git_command": "python3 tests/virglrenderer_drafts/run_tests.py --sanitize --virgl-repo \"$VIRGL_REPO\" --cube-source \"$CUBE_ORIGINAL\""
+  },
+  "host_mock_verified": true,
+  "android_objects_compiled": true,
+  "build_verified": false,
+  "installed": false,
+  "runtime_verified": false,
+  "presentation_verified": false,
+  "full_port_verified": false,
+  "license": "MIT; original source notices retained",
+  "alternative_to": "native-import-transactional-staging.json, which uses a different import contract",
+  "image_slot_limit": 16,
+  "backing_limit_bytes": 536870912,
+  "idle_device_limit": 4,
+  "upload_copy_limit_bytes": 4194304,
+  "upload_copy_per_buffer_bytes": 262144,
+  "producer_poll_ms": 0,
+  "copy_fence_wait_ns": 4000000,
+  "import_retry_ms": 250
+}

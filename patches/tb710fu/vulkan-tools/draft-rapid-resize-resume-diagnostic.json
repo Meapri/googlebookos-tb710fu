@@ -1,0 +1,100 @@
+{
+  "schema_version": 1,
+  "revision": 1,
+  "status": "draft",
+  "source_version": "Vulkan-Tools v1.4.304",
+  "source": "https://github.com/KhronosGroup/Vulkan-Tools/blob/v1.4.304/cube/cube.c",
+  "base_patch": "owned-soak-window.json",
+  "files": [
+    {
+      "path": "cube.c",
+      "sha256": "e9c4d095143496c2fe4af48fc4e5fe3b334baec3b893e776e109ba4291a8ded6",
+      "result_sha256": "b06961ed74e5f13965791fbe24a84550c7616a0c0df049337cf4efe4e3a95b56"
+    }
+  ],
+  "patch_sha256": "4fcb553ac1ff669fc753b1b3e033471f1df3e48ca726e1178026d902714d7404",
+  "scope": "Separate owned Wayland rapid resize and wake diagnostic with a bounded guest pause or explicit host handshake",
+  "opt_in": {
+    "GB_VKCUBE_OWNED_RAPID_RESUME_V1": "owned-rapid-resume-v1"
+  },
+  "optional_host_handshake": {
+    "GB_VKCUBE_HOST_WAKE_V1": "owned-stdin-v1",
+    "stdin_line": "resume",
+    "controller": "tests/virglrenderer_drafts/run_device_resume.py"
+  },
+  "required_arguments": [
+    "--wsi",
+    "wayland",
+    "--width",
+    "640",
+    "--height",
+    "480",
+    "--c",
+    "600"
+  ],
+  "required_environment": [
+    "GB_OWNED_COMPOSITOR_PID",
+    "WAYLAND_DISPLAY (wayland-0, wayland-1 or wayland-2)"
+  ],
+  "simultaneous_owned_modes_refused": true,
+  "owned_peer_uid": 1000,
+  "wl_seat_bound_in_owned_modes": false,
+  "rapid_alarm_seconds": 240,
+  "fixed_and_resize_alarm_seconds": 90,
+  "soak_alarm_seconds": 660,
+  "frame_limit": 600,
+  "cycles": 6,
+  "requests": 12,
+  "minimum_request_interval_frames": 8,
+  "confirmation_deadline_frames": 32,
+  "minimum_post_resume_presents": 32,
+  "guest_pause_seconds": 3,
+  "minimum_pause_ms": 2000,
+  "maximum_pause_ms": 180000,
+  "maximum_images_per_swapchain": 4,
+  "maximum_configure_events": 64,
+  "maximum_configure_states": 64,
+  "maximum_old_swapchain_recreations": 16,
+  "new_vulkan_calls_or_resource_policies": false,
+  "notes": [
+    "Each transition requires a fresh matching configure, a swapchain with oldSwapchain and a present returning VK_SUCCESS or VK_SUBOPTIMAL_KHR on the replacement.",
+    "The guest-only pause exercises pacing. The external controller verifies Android power transitions and sends one bounded stdin acknowledgement. Neither measures display contents or establishes kernel sleep depth.",
+    "The process refuses an incomplete sequence or invalid acknowledgement. It never sends power or input events."
+  ],
+  "host_validation": {
+    "exact_apply_reverse_reapply": true,
+    "host_helpers_verified": true,
+    "environment": "Debian 12 arm64, headless Weston 10.0.1 and Mesa Lavapipe, UID 1000 in an offline container",
+    "passed": [
+      "Both the guest-only pause and stdin host handshake completed 600 presents, 12 confirmed replacements and 536 post-resume presents",
+      "The compiled diagnostic refused a 599-frame run with exit 2",
+      "Mock controller tested sleep/wake ordering, cleanup, invalid guest sequences and renderer log evidence"
+    ],
+    "not_covered": "The host handshake used a timed callback. No adb device, Android sleep transition, Venus guest or physical presentation was tested.",
+    "headless_wayland_runtime_verified": true
+  },
+  "build_verified": true,
+  "installed": false,
+  "runtime_verified": false,
+  "device_suspend_verified": false,
+  "presentation_verified": false,
+  "full_port_verified": false,
+  "license": "Apache-2.0; original notices retained",
+  "host_helper_tests_verified": true,
+  "host_helper_test_command": "python3 tests/virglrenderer_drafts/run_tests.py",
+  "host_helper_tests": 8,
+  "host_helper_sanitizers": [
+    "address",
+    "undefined"
+  ],
+  "controller_tests": 3,
+  "device_runtime_verified": false,
+  "build_scope": "Debian 12 arm64 Wayland ELF, GCC and Vulkan-Tools v1.4.304 with generated xdg-shell and xdg-decoration stubs",
+  "candidate_binary_sha256": "322e3a795dde6f218fc083606001bc5707c4d3d269c29b0e3566ac018e319b39",
+  "candidate_binary_bytes": 373024,
+  "elf_needed": [
+    "libc.so.6",
+    "libm.so.6",
+    "libwayland-client.so.0"
+  ]
+}
