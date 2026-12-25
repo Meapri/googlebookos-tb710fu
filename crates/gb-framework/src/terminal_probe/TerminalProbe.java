@@ -103,7 +103,7 @@ public final class TerminalProbe extends Instrumentation {
                 SharedPreferences prefs=target.getSharedPreferences("terminal_settings",Context.MODE_PRIVATE);
                 int configured=prefs.getInt("memory_mib",0);
                 String before=prefs.getString("console_type","ttyd");
-                if(configured!=expectedMemory || configured<64 || configured>2048
+                if(configured!=expectedMemory || configured<64 || configured>4096
                         || !(before.equals("virtio_console") || before.equals("ttyd")))
                     throw new SecurityException("unexpected memory or console preference");
                 File linux=new File(target.getFilesDir(),"linux");
@@ -130,7 +130,7 @@ public final class TerminalProbe extends Instrumentation {
             if (action.equals("observe_startup") || action.equals("observe_immutable_startup")
                     || action.equals("observe_default_startup")) {
                 int observedMemory=manifest.getInt("memory_mib");
-                if(observedMemory<64 || observedMemory>2048)throw new IllegalArgumentException("memory bounds");
+                if(observedMemory<64 || observedMemory>4096)throw new IllegalArgumentException("memory bounds");
                 // Ordinary app initialization is needed for this action only,
                 // after the normal owner-unlock guard and on the main thread.
                 final Application app=(Application)target.getApplicationContext();
@@ -152,7 +152,7 @@ public final class TerminalProbe extends Instrumentation {
             if(!guestMode.equals("diagnostic_shell") && !guestMode.equals("normal_console"))
                 throw new IllegalArgumentException("unknown guest mode");
             boolean normalConsole=guestMode.equals("normal_console");
-            if (memory < 64 || memory > 2048 || port < 1024 || port > 65535)
+            if (memory < 64 || memory > 4096 || port < 1024 || port > 65535)
                 throw new IllegalArgumentException("profile bounds");
             File parent = new File(target.getFilesDir(), "gb-port");
             if (!parent.isDirectory() && !parent.mkdir()) throw new IOException("profile parent: "+parent);

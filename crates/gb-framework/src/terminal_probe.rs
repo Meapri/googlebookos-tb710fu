@@ -98,7 +98,7 @@ impl Manifest {
         );
         ensure!(
             self.android_user < 1000
-                && (64..=2048).contains(&self.memory_mib)
+                && (64..=4096).contains(&self.memory_mib)
                 && self.port >= 1024
                 && self.staging_attempt <= 999,
             "invalid profile bounds"
@@ -615,6 +615,11 @@ mod tests {
         assert!(m.validate().is_err());
         m.id = "owned-diagnostic".into();
         m.validate().unwrap();
+        m.memory_mib = 4096;
+        m.validate().unwrap();
+        m.memory_mib = 4097;
+        assert!(m.validate().is_err());
+        m.memory_mib = 512;
         m.staging_attempt = 999;
         m.validate().unwrap();
         m.staging_attempt = 1000;

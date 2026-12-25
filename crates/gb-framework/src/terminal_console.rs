@@ -30,7 +30,7 @@ pub fn inspect_native_console(
     memory_mib: u32,
 ) -> Result<NativeConsoleReport> {
     ensure!(
-        matches!(memory_mib, 512 | 2048),
+        matches!(memory_mib, 512 | 2048 | 4096),
         "unsupported diagnostic memory size"
     );
     ensure!(
@@ -96,6 +96,15 @@ mod tests {
         }
         assert!(
             !inspect_native_console(&evidence("# ", 466648), "VM ended: Shutdown", 2048)
+                .unwrap()
+                .guest_commands_verified
+        );
+        let r4g = inspect_native_console(&evidence("# ", 4_120_000), "VM ended: Shutdown\n", 4096)
+            .unwrap();
+        assert!(r4g.guest_commands_verified && r4g.normal_shutdown_verified);
+        assert_eq!(r4g.guest_memtotal_kib, Some(4_120_000));
+        assert!(
+            !inspect_native_console(&evidence("# ", 2_000_000), "VM ended: Shutdown\n", 4096)
                 .unwrap()
                 .guest_commands_verified
         );

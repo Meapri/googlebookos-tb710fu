@@ -56,7 +56,7 @@ final class StartupObservation {
         JSONObject json=readConfig(config);
         if(json.optBoolean("protected",true))throw new SecurityException("default config must declare a normal unprotected VM");
         int configured=target.getSharedPreferences("terminal_settings",Context.MODE_PRIVATE).getInt("memory_mib",0);
-        if(configured!=memory || configured<64 || configured>2048)
+        if(configured!=memory || configured<64 || configured>4096)
             throw new SecurityException("default app memory preference differs from requested cap");
         Map<String,String> result=new LinkedHashMap<>();
         result.put("default_app_launch","true");
