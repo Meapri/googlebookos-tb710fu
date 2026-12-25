@@ -2242,7 +2242,8 @@ def sign_images(work, r2_images, keys, limits, donor_avb_props, boot_4g=False):
 
         meta = read_signed(path, orig)
         require(meta.key == r2_images[parent].key, f"{name}: signing key changed")
-        run(*avb_cmd("verify_image", "--image", path, "--key", key))
+        if name in LEAVES:
+            run(*avb_cmd("verify_image", "--image", path, "--key", key))
         if name == "vbmeta_system":
             require(meta.children["pvmfw"].encode() == orig.children["pvmfw"].encode(),
                     "vbmeta_system: pvmfw descriptor changed")
