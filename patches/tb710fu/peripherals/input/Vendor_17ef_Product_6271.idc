@@ -1,3 +1,3 @@
-# Both Yoga Tab input nodes advertise 17ef:6271. Test detach and reattach.
-# The ROW-only device.lenovo_type hint has no confirmed R2 reader.
+# Optional external-device policy test for BOTH 17ef:6271 BUS_HOST nodes.
+# Omit for the retail baseline. Leave input class and gestures to InputReader.
 device.internal = 0

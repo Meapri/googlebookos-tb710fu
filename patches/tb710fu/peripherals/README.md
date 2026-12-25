@@ -1,15 +1,15 @@
 # TB710FU ROW 주변기기 검토용 초안
 
-대상은 `googlebookos-tb710fu-alpha1-r2-device-20261021`과 `TB710FU_ROW_OPEN_USER_Q00019.0_A16_ZUI_17.5.04.059_ST_260327`이다. [이미지 대조 보고서](../../../docs/r2-vs-stock-image-audit.md)에 원본 경로, 분석 방법, 첫날 실험 순서를 적었다.
+대상은 `googlebookos-tb710fu-alpha1-r2-device-20261021`과 `TB710FU_ROW_OPEN_USER_Q00019.0_A16_ZUI_17.5.04.059_ST_260327`이다. [이미지 대조 보고서](../../../docs/r2-vs-stock-image-audit.md)에 원본 경로와 분석 방법을, [키보드·펜 확인법](../../../docs/keyboard-pen-tuning.md)에 정발 12GB 기기 `17.5.04.025_251127_ROW`의 실측값과 R2 시험 절차를 적었다.
 
-**자동 적용하지 않는다.** 이 디렉터리는 설치기나 빌드에 연결하지 않았다. 태블릿이 도착하면 ROW와 수정하지 않은 R2를 같은 조건으로 먼저 측정한다. 특정 실패가 재현될 때만 한 번에 한 변수를 바꾼다. 원본 이미지, APK, 펌웨어, 서명 자료는 포함하지 않는다.
+**순정과 수정하지 않은 R2를 같은 조건으로 먼저 측정한다.** 아래 렌더러는 후보 파일을 하나씩 만든다. [패키징 스크립트](../../../scripts/pack-custom-r2.sh)의 `--with-peripherals`는 기본 키보드 KL, 포고 공용 IDC, BLE 클릭 KL을 함께 넣는 별도 옵션이다. 각 파일의 효과는 개별 시험으로 확인한다. 원본 이미지, APK, 펌웨어, 서명 자료는 포함하지 않는다.
 
 ## 무엇을 언제 시험할까
 
 | 확인한 차이 | 후보 파일 | 먼저 확인할 조건 |
 | --- | --- | --- |
-| `17ef:6271` 전용 IDC와 KL이 R2에서 빠짐 | [키보드 IDC](input/Vendor_17ef_Product_6271.idc), [세 키 조각](input/keyboard.kl.inc) | 키보드·터치패드가 같은 VID/PID를 광고한다. 두 노드의 이름·실제 분류·사용량 코드와 일반 키 동작을 따로 기록한다. |
-| `17ef:61a1` 전용 파일과 ZUI 버튼 처리가 빠짐 | [펜 IDC](input/Vendor_17ef_Product_61a1.idc), [클릭 조각](input/pen-click.kl.inc) | 이 ID에서 좌표가 나올 때만 IDC를 검토한다. 버튼만 보고하는 블루투스 노드라면 IDC를 제외한다. 클릭 맵은 `MSC_SCAN 0x0c0614`를 확인한 다음 별도로 시험한다. |
+| 포고 키보드와 터치패드가 `17ef:6271` 공유 | [키보드 조각](input/keyboard.kl.inc), [선택적 IDC](input/Vendor_17ef_Product_6271.idc) | 일반 키·탭·제스처는 R2 기본값부터 시험한다. 특수 키를 보완하는 KL과 두 노드의 외장 정책을 바꾸는 IDC는 별개다. |
+| 필기와 BLE 버튼이 별도 노드 | [클릭 조각](input/pen-click.kl.inc) | `17ef:61a1`에서 `MSC_SCAN 0x0c0614`와 키 이벤트가 짝을 이룰 때만 시험한다. BLE와 `NVTCapacitivePen` 어느 쪽에도 IDC를 설치하지 않는다. |
 | R2 제품 설정이 A2DP 우선순위를 `-1`로 지정 | [a2dp.patch](bluetooth/a2dp.patch) | AAC 등 지원이 확인된 동일 수신기로 기본 SBC 연결과 음성 통화를 먼저 시험한다. AAC·aptX·aptX HD·LDAC만 앱 기본값으로 되돌린다. Opus·LHDCv5는 유지한다. |
 | 제품 LE 프로필 8개가 vendor 값과 충돌 | [le-profiles.patch](bluetooth/le-profiles.patch) | 실제 속성도 꺼져 있고 LE Audio 전용 수신기로 재현될 때. 설정 화면 표시, 기본 연결, 오프로드는 별도다. |
 | LE 오프로드 값 2개가 `system_ext`와 충돌 | [le-offload.patch](bluetooth/le-offload.patch) | 프로필과 소프트웨어 경로를 먼저 검증한다. `persist.*`에 이미 저장된 값이 남을 수 있다. |
@@ -20,26 +20,47 @@
 
 ## 입력 파일을 만드는 방법
 
-`render.py`는 Python 표준 라이브러리로 원본 SHA-256, 중복 usage, 허용한 라벨을 검사하고 표준 출력으로 파일 하나를 쓴다. 저장소 루트에서 `R2_ROOT`와 `ROW_ROOT`를 각각 `system/usr` 등이 보이는 로컬 추출 루트로 설정한다. 아래 명령은 결과의 해시만 출력한다.
+`render.py`는 Python 3.9 이상과 표준 라이브러리만 사용한다. `R2_ROOT`와 `ROW_ROOT`는 각각 `system/usr`가 보이는 로컬 추출 루트, `OUT`은 새 시험용 디렉터리다. `--out-dir`을 주면 지정된 상대 경로에 파일 하나를 `0644`로 만들고 바이트와 권한을 재검사한다. 기존 파일을 덮어쓰지 않는다. 생략하면 기존처럼 원문을 표준 출력으로 내보낸다.
 
 ```sh
 P=patches/tb710fu/peripherals
-python3 "$P/render.py" keyboard "$R2_ROOT/system/usr/keylayout/Generic.kl" | shasum -a 256
-python3 "$P/render.py" pen-click "$R2_ROOT/system/usr/keylayout/Generic.kl" | shasum -a 256
+OUT="$(mktemp -d)"
+G="$R2_ROOT/system/usr/keylayout/Generic.kl"
+python3 "$P/render.py" --verify
+python3 "$P/render.py" --verify "$G"
+
+# 아래는 서로 다른 시험 트리다. 필요한 후보만 고른다.
+python3 "$P/render.py" keyboard "$G" --out-dir "$OUT/keyboard"
+python3 "$P/render.py" keyboard --hangul "$G" --out-dir "$OUT/keyboard-ko"
+python3 "$P/render.py" pen-click "$G" --out-dir "$OUT/pen"
+python3 "$P/render.py" pogo-idc --out-dir "$OUT/external"
+
+# ROW XML은 원문 대조용이다.
 python3 "$P/render.py" keyboard-xml "$ROW_ROOT/system/usr/kb-type-config/lenovo_keyboard.xml" | shasum -a 256
 python3 "$P/render.py" pen-xml "$ROW_ROOT/system/etc/pen/pen_config.xml" | shasum -a 256
 ```
 
 | 모드 | 별도 실험 트리의 후보 경로 또는 용도 | 검증한 출력 SHA-256 |
 | --- | --- | --- |
-| `keyboard` | `/system/usr/keylayout/Vendor_17ef_Product_6271.kl` | `675ef13803f7f908873737b3aa1a4d9d7c410359b26ea6f17b08b084b915df8a` |
-| `pen-click` | `/system/usr/keylayout/Vendor_17ef_Product_61a1.kl` | `549d2ab2a53c8195854d2297cf85e9ce13ee76c7303b8bf698d0a400e73b3ab0` |
+| `keyboard` | `/system/usr/keylayout/Vendor_17ef_Product_6271.kl` | `10fbbed0b1c59519ade4ac07effa623abd45ca1c7d5f293be0576e26e1010e2d` |
+| `keyboard --hangul` | 같은 경로, 122를 `LANGUAGE_SWITCH`로 교체 | `8211ae48b55f814291e7b34e2f83158e9097aacd62f7b3d1420145ed14886371` |
+| `pen-click` | `/system/usr/keylayout/Vendor_17ef_Product_61a1.kl` | `4adf41aebcda99c53b85f6a963ab9897079b57447a435b4fe4db3404400c224b` |
+| `pogo-idc` | `/system/usr/idc/Vendor_17ef_Product_6271.idc` | `95039c6b63ea7423598179c76f7a4580a90ba007a420786005fe9d367efb5efa` |
 | `keyboard-xml` | ROW 설정을 원본 그대로 로컬에서 검토 | `e21473aaee3b2336101430ff5486ccbdcbbf11c480824b1c75c3e9b6995a9515` |
 | `pen-xml` | ROW 설정을 원본 그대로 로컬에서 검토 | `b0735497ee2d99b92f552ee36505f5579e4b261b53ef582bf993dad8f42143d5` |
 
-- `.kl.inc`는 단독 배치하지 않는다. R2의 전체 `Generic.kl`을 기기별 파일 안에 보존한다. 공용 `Generic.kl`은 수정하지 않는다. 잠금·마이크 음소거·전체 화면은 R2 표준 키에 대응시킨 후보이며 원래 ZUI 동작과의 동등성은 미확인이다. 펜의 `STYLUS_BUTTON_PRIMARY`는 이벤트 전달 실험용이다.
-- IDC의 후보 위치는 같은 이름의 `/system/usr/idc/`다. ROW의 `61A1` 표기를 R2의 `%04x` 형식에 맞춰 소문자로 바꿨다. 키보드 두 노드에 터치패드 타입을 강제하지 않는다. 두 XML을 읽는 서비스가 이식되기 전에는 XML을 설치하지 않는다.
-- 키보드와 펜 모두 `dumpsys input`에서 선택된 파일을 확인하고, 원래 일반 키·단축키·필기·절전 복귀 중 하나라도 퇴행하면 해당 기기별 파일을 제외한 기준 빌드로 돌아간다.
+`--verify`는 내장 시험 데이터로 두 KL·한영 변형·IDC의 생성과 오류 거부를 검사한다. `--verify "$G"`는 [해시가 일치하는 R2 전체 원본](evidence/files.tsv)으로 같은 검사를 한다. 기기별 KL을 출력하려면 원본 `Generic.kl`이 필요하다. 검증 범위는 이 R2의 선언 문법과 검토한 변경뿐이다. 중복 스캔 코드와 HID usage를 분리해 검사하고 모든 라벨·플래그·축·LED·센서 선언을 결과와 대조한다. 공용 `Generic.kl`과 KCM은 수정하지 않는다. `.kl.inc` 조각과 ROW XML은 단독 설치하지 않는다.
+
+### R2에서 확인한 근거
+
+- **키보드** — `vendor_boot.img`의 `lenovo_keyboard.ko`에서 `hid_to_sc`(`.rodata+0x310`)의 HID `0x90`은 Linux 122(`KEY_HANGEUL`)다. ROW 6271과 R2 Generic의 144행은 모두 `KANA`다. 실물 한·영 키가 122를 보낼 때만 `--hangul`을 쓴다. `custom_key_map`(`+0x410`)과 ROW 6271 KL 448–455행이 뒷받침하는 잠금·마이크 음소거·전체 화면만 추가한다. 이 모델에서 용도가 확인되지 않은 `0x0c0390`·`0x0c0393`은 비워 둔다.
+- **보류한 키** — ROW XML에서 패드 전환 지원은 꺼져 있다. `TP_MUTE`, `SPLIT_SCREEN`, `SUPER_CONNECT`, `APP1`·`APP2`와 펜의 길게 누르기·다중 클릭·슬라이드는 [순정 키별 대조표](../../../docs/r2-vs-stock-image-audit.md)에 남겼다. R2에 같은 동작을 제공하는 처리 경로가 확인되지 않아 임의의 앱이나 단축키를 배정하지 않았다.
+- **터치패드** — R2 `libinput.so`의 파일 검색 함수(`0x100468`)와 [AOSP 검색 순서](https://android.googlesource.com/platform/frameworks/native/+/refs/heads/main/libs/input/InputDevice.cpp#66)를 대조했다. `libinputflinger.so`의 `EventHub::openDeviceLocked`(`0x1e6338`)와 `InputDevice::createMappers`(`0x201a3c`)가 [멀티터치·포인터 조건](https://android.googlesource.com/platform/frameworks/native/+/refs/heads/main/services/inputflinger/reader/EventHub.cpp#2397)에 따라 전용 매퍼를 선택한다. `device.internal`을 생략하면 버스 `0019`는 내장으로 분류된다. ROW `.059`가 쓴 `device.lenovo_type`과 다른 모델의 `gestureProp.*` 값은 옮기지 않는다.
+- **타이핑 중 오탭** — `InputReader::notifyMouseCursorFadedOnTyping`(`0x20d250`)은 `isPreventingTouchpadTaps`가 읽는 상태를 켠다. `UncapturedGestureConverter`에 탭 재개·스크롤·핀치·다중 손가락 처리 경로가 있다. 오탭 억제와 손바닥 판별 성능은 분리해서 측정한다.
+- **펜** — `nt36532_ts.ko`의 `nvt_haptics_store`(`0xa7e4`)가 `nvt_pen_max_pressure_reconfig`(`0x21d0`)를 호출한다. 인자 1이면 최대 8191, 그 외에는 4095로 입력 장치를 재등록하는 경로다. 실제 호출 여부는 미확인이다. [필압과 기울기 처리](https://android.googlesource.com/platform/frameworks/native/+/refs/heads/main/services/inputflinger/reader/mapper/TouchInputMapper.cpp#711)는 선언된 축에 맡긴다. ROW의 `Vendor_17ef_Product_61A1.idc`는 `touchScreen`을 지정한다. 좌표가 별도 노드에서 나오므로 R2용 소문자 `61a1` IDC도 만들지 않는다.
+- **프레임워크** — R2 `services.jar!classes2.dex`의 `KeyGestureController`에 Meta·Alt+Tab·언어 전환·캡처 처리, `InputSettingsObserver`에 탭 클릭 설정 전달 경로가 있다. `classes3.dex`의 `PhoneWindowManager.interceptKeyBeforeQueueing`은 스타일러스 버튼 308–311을 소비하고 `stylus_buttons_enabled`가 켜져 있으면 상태 표시줄로 보낸다. BLE 클릭을 308로 변환해도 ZUI 메모·햅틱 동작은 보장되지 않는다.
+
+별도 ARM64 컨테이너에서 R2의 `libinput.so`를 직접 로드해 `KeyLayoutMap`·`PropertyMap`으로 생성물 4개를 파싱했다. `mapKey` 결과와 `framework.jar!classes4.dex`의 `KeyEvent` 상수가 **952/952개** 일치했다(기본 318, 한영 318, 펜 316). 가상 파일 트리로 두 포고 노드의 IDC 공유, 버전 우선, 이름 대체, `0000:0000`의 이름 검색을 확인했다. 이 별도 검사는 `--verify`에 포함되지 않는다. 실제 키가 보내는 이벤트와 부팅 후 선택된 파일은 실기기에서 확인한다.
 
 ## 순정 전용 파일 32개를 각각 검토하기
 
