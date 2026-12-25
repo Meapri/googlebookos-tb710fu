@@ -33,6 +33,7 @@ linux_check() {
     shell_syntax
     virglrenderer_tests
     phone_link_tests
+    play_certification_tests
 }
 
 # --- Linux check in a container ----------------------------------------------
@@ -165,6 +166,16 @@ virglrenderer_tests() {
     if [ -f "$test" ]; then run_host_test "$test"; else echo "SKIP: $test is absent"; fi
 }
 
+play_certification_tests() {
+    local python
+    python=$(find_python) || {
+        echo "Python 3.10+ required for the Play certification tests" >&2
+        return 1
+    }
+    PYTHONDONTWRITEBYTECODE=1 "$python" -m unittest discover -s tests \
+        -p test_play_certification.py
+}
+
 phone_link_tests() {
     local test=crates/gb-framework/src/phone_link_ui_probe/host_tests.py
     # macOS may have launchers on PATH even when there is no installed JDK.
@@ -253,6 +264,7 @@ $crate/$name
     step "Tests: Python EDL bridge" bridge_tests
     step "Tests: virglrenderer drafts" virglrenderer_tests
     step "Tests: Phone Link UI probe" phone_link_tests
+    step "Tests: Play certification" play_certification_tests
     step "Shell syntax" shell_syntax
     step "Release build" cargo build --release --locked -p gb-cli -p gb-installer
 

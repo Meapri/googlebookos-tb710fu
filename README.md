@@ -67,7 +67,9 @@ Earlier hardware results have not all been repeated after the R2 factory reset.
   error until teardown finishes. Its memory menu can still display 4 GB.
 - **User selection:** some EDL resets require selecting the existing main user.
 - **Google services:** donor-specific Perks/serviceability is unsupported;
-  Play certification is not established.
+  Play certification is not established. See the
+  [certification procedure](docs/play-certification.md) for the evidence
+  capture, identity checks and the limits of Play Integrity on a re-signed build.
 - **Updates:** there is no port OTA channel. Do not install donor hardware OTAs.
 
 Bluetooth pairing/audio, external display, stylus and deep suspend/resume are

@@ -47,7 +47,9 @@ USB flashing remain physically unqualified.
   complete before reopening Terminal; do not repeatedly force-start VMs.
 - After some EDL resets, the existing main Android user needs manual selection.
 - Donor-specific Perks/serviceability features need GSC/TPM/EC functionality that
-  is not implemented on the tablet. Google Play certification is not established.
+  is not implemented on the tablet. Google Play certification is not established;
+  use the [certification procedure](../../docs/play-certification.md) to capture
+  the device state before claiming a result.
 - There is no port OTA channel. Official donor hardware OTAs are unsupported.
 
 Bluetooth pairing/audio, external display, stylus, deep suspend/resume, charging
