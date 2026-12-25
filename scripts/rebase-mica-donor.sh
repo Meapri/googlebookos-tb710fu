@@ -1986,6 +1986,7 @@ with tarfile.open(fileobj=sys.stdout.buffer, mode="w|", format=tarfile.PAX_FORMA
                 item.size = st.st_size
                 with open(src_path, "rb") as fh:
                     out.addfile(item, fh)
+                os.unlink(src_path)
         else:
             raise ValueError(f"unsupported file type for {path}: {oct(mode)}")
 """.lstrip().encode("utf-8")
