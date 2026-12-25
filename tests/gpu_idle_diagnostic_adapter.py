@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Artifact-only host adapter boundary tests: fixture native child, no firmware/VM.
 
-The actual adapter body and two std-only support modules execute. Its optional
-immutable image-probe module is stubbed disabled, explicitly outside this test.
+The actual adapter body and two std-only support modules execute. The image
+probe is disabled and consulting the 4096 MiB pool policy is a test failure.
 """
 from pathlib import Path
 import hashlib
@@ -18,36 +18,63 @@ ROOT = Path(__file__).resolve().parents[1]
 PATCH = ROOT / "patches/tb710fu/crosvm/gpu-idle-diagnostic-adapter.patch"
 MANIFEST = PATCH.with_suffix(".json")
 
+# Revision 2 records a previously built adapter/native pair. Keep that record
+# intact and pin the current 4 GiB + LINEAR opt-in adapter separately. These
+# host-only hashes make no claim about the historical binaries.
+MANIFEST_SHA256 = "adaef8796a30d76e6a80b4d2b4ccec4ca5259e454f23a6b3dcc57f90282e2103"
+HOST_BASE_SHA256 = "36b3515856773982fec3c2e4348a350d5ea54f33844ceb6ee0129378e051f8a7"
+HOST_RESULT_SHA256 = "1fe2d61e90b5e715d7f8f968fa5f3c73a1e0ee7dc219ad9aa057847316de49d4"
+
+
+def check_hash(path, expected):
+    data = path.read_bytes()
+    actual = hashlib.sha256(data).hexdigest()
+    if actual != expected:
+        raise AssertionError(f"{path.name}: expected {expected}, got {actual}")
+    return data
+
+
 class DiagnosticAdapter(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.work = tempfile.TemporaryDirectory(prefix="gb-gpu-trace-adapter-test-")
+        cls.addClassCleanup(cls.work.cleanup)
         cls.path = Path(cls.work.name)
-        cls.manifest = json.loads(MANIFEST.read_text())
-        cls.base = (ROOT / cls.manifest["base_path"]).read_bytes()
-        sha = lambda data: hashlib.sha256(data).hexdigest()
-        assert sha(cls.base) == cls.manifest["base_sha256"]
-        assert sha(PATCH.read_bytes()) == cls.manifest["patch_sha256"]
+        manifest = json.loads(check_hash(MANIFEST, MANIFEST_SHA256))
+        original = ROOT / manifest["base_path"]
+        cls.base = check_hash(original, HOST_BASE_SHA256)
+        check_hash(PATCH, manifest["patch_sha256"])
         cls.source = cls.path / "crosvm_runtime_adapter.rs"
         cls.source.write_bytes(cls.base)
-        for reverse, expected in [(False, cls.manifest["result_sha256"]),
-                                  (True, cls.manifest["base_sha256"]),
-                                  (False, cls.manifest["result_sha256"])]:
+        for reverse, expected in [(False, HOST_RESULT_SHA256),
+                                  (True, HOST_BASE_SHA256),
+                                  (False, HOST_RESULT_SHA256)]:
             command = ["patch", "--batch", "--fuzz=0", "-p1", "-i", str(PATCH)]
             if reverse:
                 command.append("--reverse")
             result = subprocess.run(command, cwd=cls.path, capture_output=True, text=True, timeout=10)
-            assert result.returncode == 0, result.stderr + result.stdout
-            assert sha(cls.source.read_bytes()) == expected
+            if result.returncode:
+                raise AssertionError(result.stderr + result.stdout)
+            check_hash(cls.source, expected)
         support = cls.path / "support"
         support.mkdir()
-        original = ROOT / cls.manifest["base_path"]
         for name in ["android_metadata_log.rs", "venus_gpu.rs"]:
-            (support / name).write_bytes((original.parent / "support" / name).read_bytes())
+            source = original.parent / "support" / name
+            pin = manifest["host_inputs"][source.relative_to(ROOT).as_posix()]
+            (support / name).write_bytes(check_hash(source, pin))
         (support / "host_image_probe.rs").write_text(
             'pub fn run(_: &std::path::Path) -> String { "image_probe outcome=disabled".into() }\n')
+        (support / "terminal_memory.rs").write_text(r'''
+pub const BASE_MIB: u32 = 2048;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Decision { pub four_gib: bool, pub reason: &'static str }
+impl Decision {
+    pub fn mib(self) -> u32 { unreachable!("no 4096 MiB decision in a trace fixture") }
+}
+pub fn probe() -> Decision { panic!("unexpected 4096 MiB pool probe") }
+''')
         subprocess.run(["rustc", "--edition=2024", "-Dwarnings", str(cls.source), "-o", str(cls.path / "crosvm")],
-                       check=True, capture_output=True, text=True, timeout=30)
+                       check=True, timeout=30)
         helper = cls.path / "helper.rs"
         helper.write_text(r'''
 use std::{io::Read, os::fd::FromRawFd};
@@ -61,7 +88,7 @@ fn main() {
 }
 ''')
         subprocess.run(["rustc", "--edition=2024", "-Dwarnings", str(helper), "-o", str(cls.path / "helper")],
-                       check=True, capture_output=True, text=True, timeout=30)
+                       check=True, timeout=30)
         for name in ["fallback/crosvm", "fallback/crosvm_minimal", "runtime/bin/crosvm"]:
             path = cls.path / name
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -69,10 +96,6 @@ fn main() {
             path.chmod(0o700)
         shutil.copyfile(cls.path / "crosvm", cls.path / "crosvm_minimal")
         (cls.path / "crosvm_minimal").chmod(0o700)
-
-    @classmethod
-    def tearDownClass(cls):
-        cls.work.cleanup()
 
     def test_only_insertions_and_byte_exact_reverse(self):
         source = self.source.read_text()

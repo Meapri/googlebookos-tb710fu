@@ -13,11 +13,19 @@ mod venus_gpu;
 
 const DEFAULT: &str = "crosvm_debian";
 const PROBE: &str = "crosvm_gb-runtime-share-probe-";
+const LINEAR_PROOF: &str = "GB_ANDROID_IMAGE_LINEAR_PROOF_V1";
+const LINEAR_PROOF_MODE: &str = "venus-dedicated-linear-v1";
 
 fn configure_image_bridge(command: &mut Command, private_venus: bool, name: Option<&str>) {
     // An inherited diagnostic flag must never change an unrelated VM profile.
     command.env_remove("GB_ANDROID_IMAGE_BRIDGE_V1");
+    command.env_remove(LINEAR_PROOF);
     if private_venus && name == Some(DEFAULT) {
+        // The draft resize workaround requires an exact host opt-in. Never
+        // pass through an arbitrary value, even for the original profile.
+        if std::env::var(LINEAR_PROOF).as_deref() == Ok(LINEAR_PROOF_MODE) {
+            command.env(LINEAR_PROOF, LINEAR_PROOF_MODE);
+        }
         command.env("GB_ANDROID_IMAGE_BRIDGE_V1", "diagnostic-linear-v1");
     }
 }
@@ -524,13 +532,22 @@ mod tests {
                 "GB_ANDROID_IMAGE_BRIDGE_V1",
                 "unrelated-inherited-selection",
             );
+            command.env(LINEAR_PROOF, "unrelated-inherited-selection");
             configure_image_bridge(&mut command, private, name);
-            let value = command
-                .get_envs()
-                .find(|(key, _)| *key == "GB_ANDROID_IMAGE_BRIDGE_V1")
-                .unwrap()
-                .1;
-            assert_eq!(value.and_then(|x| x.to_str()), expected);
+            let value = |key: &str| {
+                command
+                    .get_envs()
+                    .find(|(k, _)| *k == key)
+                    .unwrap()
+                    .1
+                    .map(|v| v.to_str().unwrap())
+            };
+            assert_eq!(value("GB_ANDROID_IMAGE_BRIDGE_V1"), expected);
+            let opted_in = std::env::var(LINEAR_PROOF).as_deref() == Ok(LINEAR_PROOF_MODE);
+            assert_eq!(
+                value(LINEAR_PROOF),
+                (expected.is_some() && opted_in).then_some(LINEAR_PROOF_MODE)
+            );
         }
     }
     #[test]
