@@ -13,7 +13,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const PARTITIONS: &[&str] = &[
+pub(crate) const PARTITIONS: &[&str] = &[
     "boot",
     "init_boot",
     "vendor_boot",
@@ -63,10 +63,41 @@ pub struct Report {
     pub device: String,
     pub source_commit: String,
     pub status: String,
+    #[serde(deserialize_with = "unique_images")]
     pub images: BTreeMap<String, Asset>,
     pub metadata: serde_json::Value,
     pub firmware_flashed: bool,
     pub clean_install_tested_by_packager: bool,
+}
+
+// A repeated JSON key must never silently replace a partition's checksum.
+pub(crate) fn unique_images<'de, D, T>(deserializer: D) -> Result<BTreeMap<String, T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    struct Images<T>(std::marker::PhantomData<T>);
+    impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Images<T> {
+        type Value = BTreeMap<String, T>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a map of unique partition names")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut images = BTreeMap::new();
+            while let Some((name, image)) = map.next_entry()? {
+                if images.insert(name, image).is_some() {
+                    return Err(serde::de::Error::custom("duplicate partition"));
+                }
+            }
+            Ok(images)
+        }
+    }
+    deserializer.deserialize_map(Images(std::marker::PhantomData))
 }
 
 fn digest_valid(value: &str) -> bool {
