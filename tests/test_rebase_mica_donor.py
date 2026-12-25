@@ -239,9 +239,9 @@ class CommandLineTests(unittest.TestCase):
             "--with-all-optimizations",
         ])
         for attr in (
-            "with_peripherals", "with_korean_kl", "with_touch_pen", "with_display_144hz",
-            "with_power_tuning", "with_memory_tuning", "with_desktop_ui_cleanup",
-            "with_phone_link_fix", "with_bluetooth", "with_row_dtb",
+            "with_peripherals", "with_korean_kl", "with_touch_pen", "with_tablet_mode_bridge",
+            "with_display_144hz", "with_power_tuning", "with_memory_tuning",
+            "with_desktop_ui_cleanup", "with_phone_link_fix", "with_bluetooth", "with_row_dtb",
             "with_landscape_boot", "with_offline_oobe", "block_donor_ota",
         ):
             self.assertTrue(getattr(args, attr), f"expected {attr}=True")
@@ -596,9 +596,13 @@ class RuntimeKlSelinuxAndWorkerTests(unittest.TestCase):
             "/system_ext/bin/gb-qesdsys u:object_r:gb_qesdsys_exec:s0\n"
             "/system_ext/gb-virt-bin-irq-v1/crosvm u:object_r:crosvm_exec:s0\n"
         ).encode("utf-8")
-        fc_min = mod.patch_system_ext_file_contexts(donor_fc, r2_fc, keep_legacy=False).decode("utf-8")
+        fc_min = mod.patch_system_ext_file_contexts(
+            donor_fc, r2_fc, keep_legacy=False,
+            extra_rules=["# comment", "/system_ext/bin/gb_tablet_mode_bridge u:object_r:gb_tablet_mode_bridge_exec:s0"],
+        ).decode("utf-8")
         self.assertNotIn("hal_gatekeeper_desktop_exec", fc_min)
         self.assertIn("gb_qesdsys_exec", fc_min)
+        self.assertIn("gb_tablet_mode_bridge_exec", fc_min)
         self.assertNotIn("gb-virt-bin-irq-v1", fc_min)
 
         seapp = mod.patch_system_ext_seapp_contexts(
@@ -613,9 +617,13 @@ class RuntimeKlSelinuxAndWorkerTests(unittest.TestCase):
         self.assertIn(f"{mod.STRONGBOX_SELECTOR} {mod.STRONGBOX_TARGET_LABEL}", svc)
         self.assertIn(f"{mod.QESDSYS_SELECTOR} {mod.QESDSYS_TARGET_LABEL}", svc)
 
-        cil = mod.append_cil_fragments(b"(type existing)\n", [mod.PEN_PROC_CIL]).decode("utf-8")
+        cil = mod.append_cil_fragments(
+            b"(type existing)\n",
+            [mod.PEN_PROC_CIL, (ROOT / "patches/tb710fu/opt/tablet-mode/gb-tb710fu-tablet-mode-bridge.cil").read_bytes()],
+        ).decode("utf-8")
         for node in ("/pen_type", "/support_pen", "/haptics", "/panel_direction", "/report_threshold"):
             self.assertIn(f"(genfscon proc {node} (u object_r gb_nvt_pen_proc ((s0) (s0))))", cil)
+        self.assertIn("(type gb_tablet_mode_bridge)", cil)
         m34 = mod.append_mapping_34_cil(b"(typeattributeset proc_34_0 (proc))\n").decode("utf-8")
         self.assertIn("(typeattributeset proc_34_0 (gb_nvt_pen_proc))", m34)
 

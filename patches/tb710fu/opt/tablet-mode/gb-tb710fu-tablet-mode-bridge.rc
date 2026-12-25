@@ -1,0 +1,13 @@
+# Lenovo Yoga Tab (TB710FU) Pogo Keyboard (17ef:6271) -> SW_TABLET_MODE bridge
+# Install to: /system_ext/etc/init/gb-tb710fu-tablet-mode-bridge.rc (0644 root:root)
+# Binary:     /system_ext/bin/gb_tablet_mode_bridge (0755 root:shell, gb_tablet_mode_bridge_exec)
+#
+# Runs unprivileged as uhid:uhid (/dev/uinput is 0660 uhid:uhid in ueventd.rc)
+# with zero Linux capabilities. Starts in class main so the virtual SW_TABLET_MODE
+# input device is ready before/as system_server DesktopDeviceStateProvider boots.
+
+service gb_tb710fu_tablet_mode_bridge /system_ext/bin/gb_tablet_mode_bridge
+    class main
+    user uhid
+    group uhid
+    seclabel u:r:gb_tablet_mode_bridge:s0

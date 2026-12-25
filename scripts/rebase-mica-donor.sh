@@ -266,6 +266,8 @@ def arguments(argv):
                    help="map scan 122 KANA -> LANGUAGE_SWITCH in Vendor_17ef_Product_6271.kl (implies --with-peripherals)")
     p.add_argument("--with-touch-pen", action="store_true",
                    help="N1+N2: NVTCapacitiveTouchScreen.idc, 5-node gb-tb710fu-pen-enable.rc, and gb_nvt_pen_proc CIL")
+    p.add_argument("--with-tablet-mode-bridge", action="store_true",
+                   help="N11: cross-compile & install gb_tablet_mode_bridge (17ef:6271 -> SW_TABLET_MODE uinput)")
     p.add_argument("--with-display-144hz", action="store_true",
                    help="N3+N7: gb-display-144hz.rc + auto-rotation + SF idle/imminent timers")
     p.add_argument("--with-power-tuning", action="store_true",
@@ -304,6 +306,7 @@ def arguments(argv):
         a.with_peripherals = True
         a.with_korean_kl = True
         a.with_touch_pen = True
+        a.with_tablet_mode_bridge = True
         a.with_display_144hz = True
         a.with_power_tuning = True
         a.with_memory_tuning = True
@@ -1294,7 +1297,7 @@ def patch_libandroid_runtime(data):
     return bytes(patched), offset
 
 
-def patch_system_ext_file_contexts(donor_data, r2_data, keep_legacy=False):
+def patch_system_ext_file_contexts(donor_data, r2_data, keep_legacy=False, extra_rules=()):
     """Remove absent Trusty gatekeeper rule and append TB710FU file_contexts rules."""
     donor_lines = donor_data.decode("utf-8").splitlines()
     out = [l for l in donor_lines if l.strip() != REMOVE_GATEKEEPER_RULE]
@@ -1312,10 +1315,11 @@ def patch_system_ext_file_contexts(donor_data, r2_data, keep_legacy=False):
 
     require(len(r2_additions) >= 7,
             f"expected at least 7 active TB710FU file_contexts rules from R2, found {len(r2_additions)}")
-    for line in r2_additions:
-        if line.strip() not in existing:
+    for line in (*r2_additions, *extra_rules):
+        s = line.strip()
+        if s and not s.startswith("#") and s not in existing:
             out.append(line)
-            existing.add(line.strip())
+            existing.add(s)
     return ("\n".join(out) + "\n").encode("utf-8")
 
 
@@ -2048,6 +2052,20 @@ def compile_worker(work, *, full_sha, full_bytes, minimal_sha, minimal_bytes, in
     return blob
 
 
+def compile_tablet_mode_bridge(work):
+    """Cross-compile gb_tablet_mode_bridge (N11) for Android API 35 AArch64 PIE."""
+    build_script = PATCH_OPT / "tablet-mode/build.sh"
+    require(build_script.is_file(), f"missing tablet-mode build script: {build_script}")
+    out_path = work / "gb_tablet_mode_bridge"
+    env = dict(os.environ)
+    env.setdefault("ANDROID_NDK_HOME", str(ndk_bin().parents[4]))
+    run("bash", str(build_script), str(out_path), env=env)
+    regular(out_path, 4 * MIB)
+    blob = out_path.read_bytes()
+    elf(out_path, blob, "bridge")
+    return blob
+
+
 def verify_selinux_with_secilc(docker, cil_files):
     """Mandatory Stage 6 gate: secilc -N -m -M true -G -c 33 cross-partition SELinux compile."""
     buf = io.BytesIO()
@@ -2495,6 +2513,7 @@ def run_preflight_and_plan(a, docker, donor_info, r2_limits, work):
             "with_peripherals": a.with_peripherals,
             "with_korean_kl": a.with_korean_kl,
             "with_touch_pen": a.with_touch_pen,
+            "with_tablet_mode_bridge": a.with_tablet_mode_bridge,
             "with_display_144hz": a.with_display_144hz,
             "with_power_tuning": a.with_power_tuning,
             "with_memory_tuning": a.with_memory_tuning,
@@ -2787,11 +2806,21 @@ def build_system_ext_changes(a, docker, donor_entries, r2_ext_entries, apex_bins
     changes["/lib64/gb-qesdsys/libandroid_runtime.so"] = (patched_runtime_so, rt_meta)
     dir_meta["/lib64/gb-qesdsys"] = dict(r2_ext_entries["/lib64/gb-qesdsys"]["metadata"])
 
-    # N3+N7 display 144Hz RC and N1+N2 pen/touch RC
+    # N3+N7 display 144Hz RC, N1+N2 pen/touch RC, and N11 tablet-mode bridge daemon
     if a.with_display_144hz:
         repo_rc("/etc/init/gb-display-144hz.rc", render_display_144hz_rc())
     if a.with_touch_pen:
         repo_rc("/etc/init/gb-tb710fu-pen-enable.rc", render_pen_enable_rc())
+    if a.with_tablet_mode_bridge:
+        bridge_bin = compile_tablet_mode_bridge(work)
+        changes["/bin/gb_tablet_mode_bridge"] = (
+            bridge_bin,
+            make_meta(0o100755, 0, 2000, len(bridge_bin), 0, "u:object_r:gb_tablet_mode_bridge_exec:s0"),
+        )
+        repo_rc(
+            "/etc/init/gb-tb710fu-tablet-mode-bridge.rc",
+            (PATCH_OPT / "tablet-mode/gb-tb710fu-tablet-mode-bridge.rc").read_bytes(),
+        )
 
     # N5: Do NOT append ro.debuggable=1 unless explicitly requested via --keep-debuggable
     if a.keep_debuggable:
@@ -2886,10 +2915,18 @@ def build_system_ext_changes(a, docker, donor_entries, r2_ext_entries, apex_bins
 
     # 5f: SELinux contexts & CIL policy
     fc_path = "/etc/selinux/system_ext_file_contexts"
+    extra_fc = []
+    if a.with_tablet_mode_bridge:
+        extra_fc.extend(
+            (PATCH_OPT / "tablet-mode/gb-tb710fu-tablet-mode-bridge.file_contexts")
+            .read_text(encoding="utf-8")
+            .splitlines()
+        )
     new_fc = patch_system_ext_file_contexts(
         docker_dump_erofs(docker, "donor_system_ext.img", fc_path),
         docker_dump_erofs(docker, "r2_system_ext.img", fc_path),
         keep_legacy=a.keep_legacy_virt_bundles,
+        extra_rules=extra_fc,
     )
     changes[fc_path] = (new_fc, donor_meta(fc_path, len(new_fc)))
 
@@ -2908,6 +2945,8 @@ def build_system_ext_changes(a, docker, donor_entries, r2_ext_entries, apex_bins
     cil_frags = [p.read_bytes() for p in ACTIVE_CIL_FILES]
     if a.with_touch_pen:
         cil_frags.append(PEN_PROC_CIL)
+    if a.with_tablet_mode_bridge:
+        cil_frags.append((PATCH_OPT / "tablet-mode/gb-tb710fu-tablet-mode-bridge.cil").read_bytes())
     new_cil = append_cil_fragments(docker_dump_erofs(docker, "donor_system_ext.img", cil_path), cil_frags)
     changes[cil_path] = (new_cil, donor_meta(cil_path, len(new_cil)))
 

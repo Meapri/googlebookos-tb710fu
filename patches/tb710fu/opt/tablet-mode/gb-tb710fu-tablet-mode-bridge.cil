@@ -1,0 +1,51 @@
+; Minimal SELinux policy for TB710FU Pogo-Keyboard -> SW_TABLET_MODE bridge daemon.
+; Append to: /system_ext/etc/selinux/system_ext_sepolicy.cil
+;
+; Verified against Alpha 1 R2 full split policy:
+;   - secilc -N -m -M true -G -c 33: exit 0
+;   - secilc -m -M true -G -c 33 (strict neverallow): 0 new violations vs R2 baseline;
+;     exit 0 against plat_sepolicy.cil + product_sepolicy.cil
+;   - /dev/uinput is u:object_r:uhid_device:s0 (0660 uhid:uhid) with no plat neverallow
+;     blocking coredomain access
+;   - /sys/devices/platform/soc/soc:lenovo_kb/ is u:object_r:sysfs_kb:s0 in
+;     vendor_sepolicy.cil:329; only sysfs:dir search is granted (never sysfs:file,
+;     preserving coredomain.te:147 neverallow compliance)
+
+(type gb_tablet_mode_bridge)
+(roletype r gb_tablet_mode_bridge)
+(typeattributeset domain (gb_tablet_mode_bridge))
+(typeattributeset coredomain (gb_tablet_mode_bridge))
+
+(type gb_tablet_mode_bridge_exec)
+(roletype object_r gb_tablet_mode_bridge_exec)
+(typeattributeset file_type (gb_tablet_mode_bridge_exec))
+(typeattributeset exec_type (gb_tablet_mode_bridge_exec))
+(typeattributeset system_file_type (gb_tablet_mode_bridge_exec))
+
+; init -> gb_tablet_mode_bridge secure domain transition
+(allow init gb_tablet_mode_bridge_exec (file (read getattr map execute open)))
+(allow init gb_tablet_mode_bridge (process (transition siginh rlimitinh)))
+(typetransition init gb_tablet_mode_bridge_exec process gb_tablet_mode_bridge)
+(allow gb_tablet_mode_bridge gb_tablet_mode_bridge_exec (file (read getattr map execute open entrypoint)))
+(allow gb_tablet_mode_bridge init (process (sigchld)))
+(allow gb_tablet_mode_bridge init (fd (use)))
+
+; Virtual EV_SW / SW_TABLET_MODE switch device via /dev/uinput (uhid_device)
+(allow gb_tablet_mode_bridge uhid_device (chr_file (ioctl read write getattr open)))
+
+; Zero-polling kernel hotplug uevent monitoring (NETLINK_KOBJECT_UEVENT)
+(allow gb_tablet_mode_bridge self (netlink_kobject_uevent_socket (create bind read getattr getopt setopt)))
+
+; Read-only initial/settle connection state from /sys/devices/platform/soc/soc:lenovo_kb/kb_connect_status
+(allow gb_tablet_mode_bridge sysfs (dir (search)))
+(allow gb_tablet_mode_bridge sysfs_kb (dir (search getattr open read)))
+(allow gb_tablet_mode_bridge sysfs_kb (file (read open getattr)))
+
+; Android logd IPC for logcat diagnostics
+(allow gb_tablet_mode_bridge logdw_socket (sock_file (write)))
+(allow gb_tablet_mode_bridge logd (unix_dgram_socket (sendto)))
+
+; Defense-in-depth neverallows for this daemon
+(neverallow gb_tablet_mode_bridge self (capability (sys_admin sys_boot sys_module sys_ptrace mknod dac_override dac_read_search)))
+(neverallow gb_tablet_mode_bridge self (capability2 (mac_admin mac_override)))
+(neverallow gb_tablet_mode_bridge dev_type (blk_file (read write open append)))

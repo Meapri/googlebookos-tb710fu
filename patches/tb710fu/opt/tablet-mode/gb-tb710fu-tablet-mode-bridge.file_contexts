@@ -1,0 +1,2 @@
+# Append to: /system_ext/etc/selinux/system_ext_file_contexts
+/system_ext/bin/gb_tablet_mode_bridge u:object_r:gb_tablet_mode_bridge_exec:s0
