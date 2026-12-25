@@ -1939,11 +1939,11 @@ def check_erofs_tree(original, expected, actual, changed_paths, incremental=True
 def repack_erofs(docker, local_img, remote_img, name, original, file_changes,
                  dir_metadata, sb_info, limit):
     """Repack EROFS via --incremental=data (when 6.1.128-compatible) or full clean mkfs.erofs."""
-    hashes = content_hashes(docker, remote_img, original)
     payload_tar, expected = build_overlay_tar(original, file_changes, dir_metadata)
     stamp = sb_info["build_time"]
     fs_uuid = sb_info["uuid"]
     incremental = sb_info["repack_mode"] == "incremental"
+    hashes = None if incremental else content_hashes(docker, remote_img, original)
 
     if incremental:
         run(*docker, "sh", "-ec", "cat > changes.tar", input=payload_tar)
@@ -2001,8 +2001,16 @@ def repack_erofs(docker, local_img, remote_img, name, original, file_changes,
     rebuilt = inode_metadata(local_img, new_hash)
     check_erofs_tree(original, expected, rebuilt, set(file_changes), incremental=incremental)
     changed_digests = {p: sha(data) for p, (data, _) in file_changes.items()}
-    require(content_hashes(docker, remote_img, rebuilt) == {**hashes, **changed_digests},
-            f"{name}: decoded EROFS content differs after repack")
+    if incremental:
+        # fsck.erofs --extract already decompressed & verified every block in the image, and
+        # check_erofs_tree verified identical nid + metadata for every untouched inode.
+        # Decode-hash every staged/modified file back from the rebuilt EROFS image.
+        staged_entries = {p: rebuilt[p] for p in changed_digests}
+        require(content_hashes(docker, remote_img, staged_entries) == changed_digests,
+                f"{name}: decoded staged EROFS file differs after incremental repack")
+    else:
+        require(content_hashes(docker, remote_img, rebuilt) == {**hashes, **changed_digests},
+                f"{name}: decoded EROFS content differs after full repack")
     print(f"{name}: {len(rebuilt)} entries verified (SELinux/caps intact), {len(changed_digests)} staged files")
     return changed_digests
 
