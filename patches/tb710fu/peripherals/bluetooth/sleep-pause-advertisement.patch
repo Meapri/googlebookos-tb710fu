@@ -1,0 +1,7 @@
+--- a/product/etc/build.prop
++++ b/product/etc/build.prop
+@@ -153,3 +153,3 @@
+ bluetooth.power.suspend.stop_le_scan.enabled=true
+-bluetooth.power.suspend.pause_advertisement.enabled=true
++bluetooth.power.suspend.pause_advertisement.enabled=false
+ # Sysprop: Bluetooth wakelock timeout at resume

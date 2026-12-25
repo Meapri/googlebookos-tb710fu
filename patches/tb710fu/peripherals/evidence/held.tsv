@@ -1,0 +1,33 @@
+row_path	status	validation_required
+/apex/com.android.bt/etc/bluetooth/bt_did.conf	hold	Belongs to a different Bluetooth APEX and stack version
+/apex/com.android.bt/etc/bluetooth/cs_configs.xml	hold	Belongs to a different Bluetooth APEX and stack version
+/system/etc/motorola/bgintents/com.lenovo.penservice.bgintents.xml	hold	Requires original client and a new permission review
+/system/etc/pen/pen_config.xml	hold	Requires original client and a new permission review
+/system/etc/permissions/privapp-permissions-com.zui.pengen.xml	hold	Requires original client and a new permission review
+/system/etc/permissions/privapp-permissions-lenovoime.xml	hold	Requires original client and a new permission review
+/system/etc/sysconfig/initial-stopped-states-com.lenovo.penservice.xml	hold	Requires original client and a new permission review
+/system/usr/idc/Vendor_04f3_Product_31f3.idc	hold	No evidence this additional accessory ID belongs to the requested hardware
+/system/usr/idc/Vendor_056a_Product_0528.idc	hold	No evidence this additional accessory ID belongs to the requested hardware
+/system/usr/idc/Vendor_17ef_Product_6127.idc	hold	No evidence this additional accessory ID belongs to the requested hardware
+/system/usr/idc/Vendor_17ef_Product_612b.idc	hold	No evidence this additional accessory ID belongs to the requested hardware
+/system/usr/idc/Vendor_17ef_Product_613d.idc	hold	No evidence this additional accessory ID belongs to the requested hardware
+/system/usr/idc/Vendor_17ef_Product_6171.idc	hold	No evidence this additional accessory ID belongs to the requested hardware
+/system/usr/idc/Vendor_17ef_Product_6175.idc	hold	No evidence this additional accessory ID belongs to the requested hardware
+/system/usr/idc/Vendor_17ef_Product_617f.idc	hold	No evidence this additional accessory ID belongs to the requested hardware
+/system/usr/idc/Vendor_17ef_Product_61A1.idc	lab-only	Confirm Bluetooth device identity and coordinates or click events separately
+/system/usr/idc/Vendor_17ef_Product_61ba.idc	hold	No evidence this additional accessory ID belongs to the requested hardware
+/system/usr/idc/Vendor_17ef_Product_6271.idc	replacement	Confirm shared keyboard and touchpad IDs and observed usage events
+/system/usr/idc/Vendor_beef_Product_dead.idc	hold	ZUI stylus ID unconfirmed for NVTCapacitivePen
+/system/usr/kb-type-config/lenovo_keyboard.xml	hold	No proven R2 kb-type-config reader
+/system/usr/keylayout/Vendor_17ef_Product_610b.kl	hold	No evidence this additional accessory ID belongs to the requested hardware
+/system/usr/keylayout/Vendor_17ef_Product_6127.kl	hold	No evidence this additional accessory ID belongs to the requested hardware
+/system/usr/keylayout/Vendor_17ef_Product_612b.kl	hold	No evidence this additional accessory ID belongs to the requested hardware
+/system/usr/keylayout/Vendor_17ef_Product_613d.kl	hold	No evidence this additional accessory ID belongs to the requested hardware
+/system/usr/keylayout/Vendor_17ef_Product_6171.kl	hold	No evidence this additional accessory ID belongs to the requested hardware
+/system/usr/keylayout/Vendor_17ef_Product_6175.kl	hold	No evidence this additional accessory ID belongs to the requested hardware
+/system/usr/keylayout/Vendor_17ef_Product_617f.kl	hold	No evidence this additional accessory ID belongs to the requested hardware
+/system/usr/keylayout/Vendor_17ef_Product_619e.kl	hold	No evidence this additional accessory ID belongs to the requested hardware
+/system/usr/keylayout/Vendor_17ef_Product_61a1.kl	lab-only	Confirm Bluetooth device identity and coordinates or click events separately
+/system/usr/keylayout/Vendor_17ef_Product_61ba.kl	hold	No evidence this additional accessory ID belongs to the requested hardware
+/system/usr/keylayout/Vendor_17ef_Product_6271.kl	replacement	Confirm shared keyboard and touchpad IDs and observed usage events
+/system/usr/keylayout/gpio-keys.kl	hold	Confirm independent GPIO node and scan codes 102 or 766 on this board

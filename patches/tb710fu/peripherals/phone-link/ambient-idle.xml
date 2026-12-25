@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Optional product/etc/sysconfig fragment. Only test after updated CDS
+     works awake and a reproducible idle-only failure has been measured. -->
+<config>
+    <allow-in-power-save package="com.google.ambient.streaming" />
+</config>

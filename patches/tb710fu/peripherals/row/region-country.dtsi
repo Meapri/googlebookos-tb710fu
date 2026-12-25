@@ -1,0 +1,5 @@
+// Source-only experiment for the matching ROW hardware revision.
+// Include after the base tree only if the runtime region is demonstrably wrong.
+&{/} {
+    region_country = "ROW";
+};

@@ -1,0 +1,13 @@
+--- a/product/etc/build.prop
++++ b/product/etc/build.prop
+@@ -140,9 +140,3 @@
+ #bluetooth.a2dp_offload.disabled?=true
+-# Disable all A2DP codecs but SBC
+-# TODO(b/356936107): Disable them to facilitate development. Enable them
+-# will be separated effort in the future.
+-bluetooth.a2dp.source.aac_priority.config=-1
+-bluetooth.a2dp.source.aptx_priority.config=-1
+-bluetooth.a2dp.source.aptx_hd_priority.config=-1
+-bluetooth.a2dp.source.ldac_priority.config=-1
++# Try stack defaults for the four non-SBC codecs listed by the vendor.
+ bluetooth.a2dp.source.opus_priority.config=-1

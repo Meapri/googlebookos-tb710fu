@@ -1,0 +1,11 @@
+--- a/product/etc/build.prop
++++ b/product/etc/build.prop
+@@ -156,6 +156,4 @@
+ bluetooth.core.acl.wakelock_timeout=5000
+-# MSFT Extension hardware scanning offload
+-bluetooth.core.le.use_msft_hci_ext=true
+-# Intel=0xFC1E
+-bluetooth.hci.msft_vendor_opcode=64542
++# Use the controller default scanning path. Do not supply an Intel opcode.
++bluetooth.core.le.use_msft_hci_ext=false
+ # COD: Service=None, Major=Computer, Minor=Laptop

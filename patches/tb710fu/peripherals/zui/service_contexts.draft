@@ -1,0 +1,6 @@
+# Only with matching implementations in system_server. No vendor HAL changes.
+lenovokeyboard          u:object_r:zui_keyboard_manager_service:s0
+zui_input_manager       u:object_r:zui_input_manager_service:s0
+zui_stylus_pen_manager  u:object_r:zui_input_manager_service:s0
+zui_pen_haptic          u:object_r:zui_pen_haptic:s0
+zuibattery              u:object_r:zuibattery_service:s0

@@ -1,0 +1,7 @@
+--- a/product/etc/build.prop
++++ b/product/etc/build.prop
+@@ -151,3 +151,3 @@
+ bluetooth.power.suspend.disconnect_acl.enabled=true
+-bluetooth.power.suspend.scan_mode_none.enabled=true
++bluetooth.power.suspend.scan_mode_none.enabled=false
+ bluetooth.power.suspend.stop_le_scan.enabled=true

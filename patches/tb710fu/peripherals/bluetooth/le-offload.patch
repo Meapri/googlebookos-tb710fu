@@ -1,0 +1,9 @@
+--- a/product/etc/build.prop
++++ b/product/etc/build.prop
+@@ -68,5 +68,3 @@
+ bluetooth.a2dp_offload.disabled=false
+-# LEAudio offload support disabled
+-ro.bluetooth.leaudio_offload.supported=false
+-persist.bluetooth.leaudio_offload.disabled=true
++# Inherit the system_ext LE Audio offload pair on a clean test profile.
+ bluetooth.core.le_audio.codec_extension_aidl.enabled=false

@@ -1,0 +1,16 @@
+# Review only. Each line is intentionally commented out.
+# ROW /system/build.prop
+# 129   Missing target .so in both compared filesystem inventories.
+# ro.bluetooth.library_name=libbluetooth_qti.so
+# 193   The retained vendor health service handles charger-only boot.
+# ro.charger.enable_suspend=1
+# 287   No matching literal in the R2 SurfaceFlinger executable.
+# ro.surface_flinger.set_pen_timer_ms=10000
+#
+# ROW /product/etc/build.prop
+# 65    Vendor default is 600. Measure actual unplug routing delay first.
+# audio.sys.noisy.broadcast.delay=500
+# 68    Confirm the offload path and player before changing duration policy.
+# audio.offload.min.duration.secs=30
+# 89    Peripheral role only. The tablet already enables the HID host role.
+# bluetooth.profile.hid.device.enabled=true

@@ -1,0 +1,3 @@
+# Preserve the two ROW labels only for a verified consumer of these properties.
+ro.lenovo.pen_info        u:object_r:lenovo_pen_prop:s0
+ro.lenovo.pen.event.name  u:object_r:lenovo_pen_prop:s0

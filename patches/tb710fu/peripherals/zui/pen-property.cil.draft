@@ -1,0 +1,7 @@
+; Review only. The lgsi vendor properties are separate and already present.
+; No property writer or app access is added.
+(type lenovo_pen_prop)
+(roletype object_r lenovo_pen_prop)
+(typeattributeset property_type (lenovo_pen_prop))
+(typeattributeset system_property_type (lenovo_pen_prop))
+(allow system_server lenovo_pen_prop (file (read getattr map open)))

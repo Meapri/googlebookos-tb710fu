@@ -1,0 +1,19 @@
+; Review only. Keep out of builds until the corresponding service exists.
+; Restrict the candidate to server registration and lookup. No new app
+; domains, client grants, device access or HAL permissions.
+(type zui_keyboard_manager_service)
+(roletype object_r zui_keyboard_manager_service)
+(type zui_input_manager_service)
+(roletype object_r zui_input_manager_service)
+(type zui_pen_haptic)
+(roletype object_r zui_pen_haptic)
+(type zuibattery_service)
+(roletype object_r zuibattery_service)
+(typeattributeset service_manager_type
+    (zui_keyboard_manager_service zui_input_manager_service zui_pen_haptic zuibattery_service))
+; The R2 platform already grants add/find to system_server for this attribute.
+; Keep the battery type out of it until ownership is known.
+(typeattributeset system_server_service
+    (zui_keyboard_manager_service zui_input_manager_service zui_pen_haptic))
+; The explicit ROW rule for zuibattery only shows find. Check the actual owner.
+(allow system_server zuibattery_service (service_manager (find)))

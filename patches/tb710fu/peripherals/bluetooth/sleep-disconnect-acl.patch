@@ -1,0 +1,7 @@
+--- a/product/etc/build.prop
++++ b/product/etc/build.prop
+@@ -150,3 +150,3 @@
+ # Bluetooth adapter suspend management
+-bluetooth.power.suspend.disconnect_acl.enabled=true
++bluetooth.power.suspend.disconnect_acl.enabled=false
+ bluetooth.power.suspend.scan_mode_none.enabled=true
