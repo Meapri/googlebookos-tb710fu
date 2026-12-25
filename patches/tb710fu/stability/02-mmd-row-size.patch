@@ -1,0 +1,11 @@
+--- a/system/build.prop
++++ b/system/build.prop
+@@ -143,7 +143,7 @@
+ dalvik.vm.boot-dex2oat-threads=4
+ dalvik.vm.dex2oat-threads=4
+ mmd.zram.enabled=true
+-mmd.zram.size=150%
++mmd.zram.size=80%
+ mmd.zram.writeback.enabled=false
+ mmd.zram.writeback.use_nr_tags_prop=false
+ mmd.zram.recompression.enabled=false
