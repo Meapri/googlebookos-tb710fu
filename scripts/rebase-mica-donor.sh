@@ -2108,6 +2108,11 @@ def verify_selinux_with_secilc(docker, cil_files):
     ordered_names = []
     with tarfile.open(fileobj=buf, mode="w", format=tarfile.PAX_FORMAT) as archive:
         for idx, (label, data) in enumerate(cil_files):
+            if label == "plat_sepolicy.cil":
+                # Debian trixie secilc 3.7 predates Android 17's functionfs_seclabel policycap
+                # (already present in stock 276.R2 and compiled by on-device Android 17 /system/bin/secilc).
+                # Filter only on the temporary host-verification copy; the image file is never modified.
+                data = data.replace(b"(policycap functionfs_seclabel)\n", b"; filtered for host secilc 3.7\n")
             fname = f"cil/{idx:02d}-{label.replace('/', '_')}"
             item = tarfile.TarInfo(fname)
             item.size = len(data)
