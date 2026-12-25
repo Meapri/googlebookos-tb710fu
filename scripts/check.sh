@@ -16,7 +16,7 @@ followed by a list of what still needs Linux.
 Environment:
   GB_CHECK_DOCKER_IMAGE  Container image (default: rust:1-bookworm)
   CARGO_BUILD_JOBS       Parallel jobs; lower it if the Docker VM runs out of memory
-  GB_PYTHON              Python 3.10+ for the EDL bridge tests on macOS
+  GB_PYTHON              Python 3.10+ for host tests (inside --docker: container Python)
   GB_HOST_DIR            Directory with edl-python (default: beside this checkout)
 USAGE
 }
@@ -30,6 +30,9 @@ linux_check() {
     cargo test --workspace --locked --no-fail-fast
     cargo test --locked -p gb-boot-logger --example crosvm_runtime_adapter --example terminal_mount_worker
     cargo build --release --locked -p gb-cli -p gb-installer
+    shell_syntax
+    virglrenderer_tests
+    phone_link_tests
 }
 
 # --- Linux check in a container ----------------------------------------------
@@ -69,6 +72,7 @@ docker_check() {
             RUSTUP_TOOLCHAIN=$(rustup default | cut -d" " -f1)
             export RUSTUP_TOOLCHAIN
             rustup --quiet component add rustfmt clippy
+            printf "Checking Linux %s with %s\n" "$(uname -m)" "$(rustc --version)"
             exec ./scripts/check.sh
         '
 }
@@ -78,7 +82,6 @@ docker_check() {
 # These call Linux-only syscalls and do not compile on macOS.
 LINUX_ONLY_CRATE=gb-boot-logger
 LINUX_ONLY_EXAMPLES="
-gb-framework/usb_role_snapshot
 gb-tools/guest_accept_load
 gb-tools/guest_venus_profile
 gb-tools/trace_owned_virtgpu
@@ -89,7 +92,6 @@ LINUX_ONLY_TESTS="
 clean_room_publication_is_reproducible
 changed_inputs_invalidate_cache_and_destination_is_preserved
 end_to_end_extract_cache_offline_validate_and_block_flash
-guest_graphics::tests::publishes_reversible_artifacts_and_refuses_changed_inputs_or_overwrite
 public_export::tests::dirty_selected_worktree_staged_addition_and_index_refused_but_unselected_dirty_allowed
 public_export::tests::executable_mode_normalizes_and_special_worktree_bits_do_not_leak
 public_export::tests::explicit_exclusions_allow_known_private_subtrees_and_private_literals_stay_private
@@ -98,8 +100,6 @@ range_delta::tests::staged_ranges_reconstruct_complete_partition_and_preserve_so
 rom_release::tests::cached_archives_survive_missing_raw_sources_and_reject_corruption
 rom_release::tests::changed_images_are_rebuilt_while_other_archives_are_reused
 rom_release::tests::deterministic_assets_roundtrip_and_do_not_expose_input_paths
-seccomp_compat::tests::requires_pinned_matching_evidence_and_never_replaces_output
-terminal_soak::tests::verifies_pins_bounds_symlinks_and_noclobber_publication
 "
 
 FAILED_STEPS=()
@@ -153,12 +153,47 @@ bridge_tests() {
     PYTHONDONTWRITEBYTECODE=1 "$python" -m unittest discover -s tests -p test_edl_installer_bridge.py
 }
 
+run_host_test() {
+    local python
+    python=$(find_python) || { echo "Python 3.10+ required for $1" >&2; return 1; }
+    printf 'Running %s\n' "$1"
+    PYTHONDONTWRITEBYTECODE=1 "$python" "$1"
+}
+
+virglrenderer_tests() {
+    local test=tests/virglrenderer_drafts/run_tests.py
+    if [ -f "$test" ]; then run_host_test "$test"; else echo "SKIP: $test is absent"; fi
+}
+
+phone_link_tests() {
+    local test=crates/gb-framework/src/phone_link_ui_probe/host_tests.py
+    # macOS may have launchers on PATH even when there is no installed JDK.
+    if [ ! -f "$test" ]; then
+        echo "SKIP: $test is absent"
+    elif javac -version >/dev/null 2>&1 && java -version >/dev/null 2>&1; then
+        run_host_test "$test"
+    else
+        echo "SKIP: $test needs javac and java"
+    fi
+}
+
 shell_syntax() {
-    local file result=0
-    while IFS= read -r file; do
-        bash -n "$file" || result=1
-    done < <(find scripts crates patches -type f -name '*.sh' | sort)
-    return "$result"
+    local file first count=0 result=0
+    # Keep checking sourced *.sh files too. Executable shell entry points can
+    # lack an extension, and scripts/ also contains Python and other languages.
+    find scripts crates patches -type f \( -name '*.sh' -o -path 'scripts/*' \) -print0 | (
+        while IFS= read -r -d '' file; do
+            if [[ $file != *.sh ]]; then
+                [ -x "$file" ] || continue
+                IFS= read -r first < "$file" || [ -n "$first" ] || continue
+                [[ $first =~ ^#!.*[[:space:]/](ba|da|k|z)?sh([[:space:]]|$) ]] || continue
+            fi
+            bash -n "$file" || result=1
+            count=$((count + 1))
+        done
+        printf 'Shell syntax: %d files checked\n' "$count"
+        exit "$result"
+    )
 }
 
 # Report the outcome of the tests the main run skipped. Never fails the check:
@@ -168,7 +203,7 @@ linux_only_test_report() {
     # Without names, Cargo would run every test.
     [ -n "${LINUX_ONLY_TESTS//[[:space:]]/}" ] || return 0
     # shellcheck disable=SC2086
-    output=$(cargo test --locked --no-fail-fast -p gb-build -p gb-cli -p gb-framework \
+    output=$(cargo test --locked --no-fail-fast -p gb-build -p gb-cli \
         --lib --test offline_pipeline -- --exact $LINUX_ONLY_TESTS 2>&1) || true
     for name in $LINUX_ONLY_TESTS; do
         case "$output" in
@@ -216,6 +251,8 @@ $crate/$name
         --exclude "$LINUX_ONLY_CRATE" --exclude gb-installer --lib --bins --tests -- --exact ${skip[@]+"${skip[@]}"}
     step "Tests: gb-installer with simulated EDL" installer_tests
     step "Tests: Python EDL bridge" bridge_tests
+    step "Tests: virglrenderer drafts" virglrenderer_tests
+    step "Tests: Phone Link UI probe" phone_link_tests
     step "Shell syntax" shell_syntax
     step "Release build" cargo build --release --locked -p gb-cli -p gb-installer
 
