@@ -1,0 +1,9 @@
+--- a/system/build.prop
++++ b/system/build.prop
+@@ -132,4 +132,5 @@
+ persist.sys.settings.enable_desktop_ui=true
+ ro.surface_flinger.set_idle_timer_ms=1000
+-software_update_preference_visibility=true
++# TB710FU port: hide donor OS update UI in Settings (fork uses EDL channel).
++software_update_preference_visibility=false
+ persist.messages.tablet.remote_mode.enabled=true

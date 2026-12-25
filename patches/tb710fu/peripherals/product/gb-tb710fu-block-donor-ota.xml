@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- TB710FU port: disable donor OS OTA polling/notifications while leaving
+     Google Play Store, account sign-in, app updates and ResumeOnReboot intact. -->
+<config>
+    <component-override package="com.google.android.gms">
+        <component class="com.google.android.gms.update.SystemUpdateService" enabled="false" />
+        <component class="com.google.android.gms.update.SystemUpdateActivity" enabled="false" />
+        <component class="com.google.android.gms.update.SystemUpdateGcmTaskService" enabled="false" />
+        <component class="com.google.android.gms.update.SystemUpdatePersistentListenerService" enabled="false" />
+        <component class="com.google.android.gms.update.OtaSuggestionActivity" enabled="false" />
+        <component class="com.google.android.gms.update.OtaSuggestionSummaryProvider" enabled="false" />
+        <component class="com.google.android.gms.update.UpdateJobService" enabled="false" />
+        <component class="com.google.android.gms.update.phone.PopupDialog" enabled="false" />
+        <component class="com.google.android.gms.update.UucNotificationReceiverService" enabled="false" />
+    </component-override>
+    <component-override package="com.google.android.setupwizard">
+        <component class="com.google.android.setupwizard.update.OtaUpdateActivity" enabled="false" />
+        <component class="com.google.android.setupwizard.update.OtaUpdateCheck" enabled="false" />
+    </component-override>
+</config>

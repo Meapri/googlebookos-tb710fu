@@ -101,6 +101,8 @@ def arguments(argv):
                    help="rotate bootanimation to landscape and unlock SetupWizard rotation")
     p.add_argument("--with-offline-oobe", action="store_true",
                    help="allow offline OOBE setup without donor OTA network lock")
+    p.add_argument("--block-donor-ota", action="store_true",
+                   help="disable update_engine auto-start, hide OS update UI, and disable GMS/SUW donor OTA components")
     p.add_argument("--with-virglrenderer", type=Path, metavar="LIBVIRGLRENDERER.SO")
     p.add_argument("--with-4g-vm", dest="vm", nargs=3, type=Path, metavar=("IMAGE", "CROSVM", "ADAPTER"),
                    help="indivisible 4096 MiB bundle, crosvm must include the matching shim")
@@ -115,7 +117,7 @@ def arguments(argv):
     if not a.plan and not a.out:
         p.error("--out is required unless --plan is used")
     if not a.plan and not any((a.with_peripherals, a.with_bluetooth, a.with_row_dtb,
-                               a.with_landscape_boot, a.with_offline_oobe,
+                               a.with_landscape_boot, a.with_offline_oobe, a.block_donor_ota,
                                a.with_virglrenderer, a.vm)):
         p.error("choose at least one --with-* option for a custom release")
     if a.version is None:
@@ -517,6 +519,64 @@ def patch_vendor_boot_row_dtb(vendor_boot, limit):
     return {"dtb_region_country_row": sha(data)}
 
 
+def donor_ota_system_inputs():
+    patches = {}
+    for name, target in (
+        ("disable-update-engine", "system/etc/init/update_engine.rc"),
+        ("hide-software-update-pref", "system/build.prop"),
+    ):
+        path = PATCH / "system" / (name + ".patch")
+        regular(path, 65536)
+        data = path.read_bytes()
+        stats = output("git", "apply", "--no-index", "--numstat", "-", input=data, cwd=ROOT)
+        require(re.fullmatch(rf"\d+\t\d+\t{re.escape(target)}\n".encode(), stats)
+                and data.startswith(f"--- a/{target}\n+++ b/{target}\n@@ ".encode()),
+                f"unexpected system donor-OTA patch: {name}")
+        patches[target] = data
+    return patches
+
+
+def donor_ota_product_xml():
+    path = PATCH / "product/gb-tb710fu-block-donor-ota.xml"
+    regular(path, 65536)
+    data = path.read_bytes()
+    require(b"<component-override package=\"com.google.android.gms\">" in data
+            and b"SystemUpdateService" in data,
+            "invalid donor-OTA sysconfig component-override XML")
+    return data
+
+
+def system_files(read, work, spec):
+    changes = {}
+    if spec.get("shared_idc") is not None:
+        changes.update(peripheral_files(read, work, spec["shared_idc"]))
+    sys_patches = spec.get("sys_patches") or {}
+    if sys_patches:
+        env = dict(os.environ, GIT_CEILING_DIRECTORIES=str(work.parent))
+        for rel_target, data in sys_patches.items():
+            image_path = "/" + rel_target
+            local = work / "sys-patch" / rel_target
+            local.parent.mkdir(parents=True, exist_ok=True)
+            original = read(image_path)
+            local.write_bytes(original)
+            cmd = ("git", "apply", "--no-index", "--whitespace=error", f"--include={rel_target}")
+            run(*cmd, "--check", "-", input=data, cwd=work / "sys-patch", env=env)
+            run(*cmd, "-", input=data, cwd=work / "sys-patch", env=env)
+            updated = local.read_bytes()
+            require(updated != original, f"patch did not change {image_path}")
+            changes[image_path] = updated
+    return changes
+
+
+def product_files(read, work, spec):
+    changes = {}
+    if spec.get("prop_patches"):
+        changes.update(bluetooth_files(read, work, spec["prop_patches"]))
+    if spec.get("sysconfig_xml") is not None:
+        changes["/etc/sysconfig/gb-tb710fu-block-donor-ota.xml"] = spec["sysconfig_xml"]
+    return changes
+
+
 def bluetooth_files(read, work, patches):
     prop = work / "product/etc/build.prop"
     prop.parent.mkdir(parents=True)
@@ -657,6 +717,9 @@ def overlay(entries, changes):
             require(path not in entries, f"R2 already has {path}")
             reference = ("/system/usr/keylayout/Generic.kl" if path.endswith(".kl")
                          else "/system/usr/idc/Vendor_004c_Product_0265.idc")
+        elif path == "/etc/sysconfig/gb-tb710fu-block-donor-ota.xml":
+            require(path not in entries, f"R2 already has {path}")
+            reference = "/etc/sysconfig/google.xml"
         meta = expected[reference]
         require(stat.S_ISREG(meta["mode"]) and meta["nlink"] == 1 and data, f"invalid replacement: {path}")
         expected[path] = dict(meta, size=len(data))
@@ -718,9 +781,9 @@ def edit_erofs(docker, work, name, inputs, limit):
         return data
 
     if name == "system":
-        changes = peripheral_files(read, work, inputs)
+        changes = system_files(read, work, inputs)
     elif name == "product":
-        changes = bluetooth_files(read, work, inputs)
+        changes = product_files(read, work, inputs)
     else:
         changes = runtime_files(read, work, inputs, hashes)
     payload, expected = overlay(original, changes)
@@ -944,13 +1007,25 @@ def main(argv):
     pack_sha = digest(SCRIPT)
     native = native_inputs(a)
     edits = {}
+    system_spec = {}
     if a.with_peripherals:
-        edits["system"] = peripheral_inputs()
+        system_spec["shared_idc"] = peripheral_inputs()
         print("system: 17ef:6271 keyboard KL + shared IDC, 17ef:61a1 BLE pen button KL")
+    if a.block_donor_ota:
+        system_spec["sys_patches"] = donor_ota_system_inputs()
+        print("system: disable update_engine auto-enable and hide Settings OS update preference")
+    if system_spec:
+        edits["system"] = system_spec
+    product_spec = {}
     product_patches = product_prop_inputs(a)
     if product_patches:
-        edits["product"] = product_patches
+        product_spec["prop_patches"] = product_patches
         print("product: " + ", ".join(product_patches))
+    if a.block_donor_ota:
+        product_spec["sysconfig_xml"] = donor_ota_product_xml()
+        print("product: add /etc/sysconfig/gb-tb710fu-block-donor-ota.xml component-override")
+    if product_spec:
+        edits["product"] = product_spec
     if a.with_row_dtb:
         print("vendor_boot: restore ROW region_country in 6 DTBs (18 bytes)")
     if native:
