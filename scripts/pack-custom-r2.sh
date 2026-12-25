@@ -44,6 +44,9 @@ FILESYSTEMS = {"boot": "Android boot v4", "init_boot": "Android init_boot v4",
                "vbmeta": "AVB0", "vbmeta_system": "AVB0"}
 CHAIN = {"recovery": 1, "vbmeta_system": 2, "boot": 3}
 BT = ("a2dp", "le-profiles", "le-offload")
+ROW_DTB_OFFSET = 8_687_616
+ROW_DTB_SIZE = 3_243_613
+ROW_REGION_OFFSETS = (200, 470_502, 1_069_856, 1_540_162, 2_057_388, 2_652_748)
 RUNTIME = "/gb-virt-bin-runtime-v1"
 LIBS = "/lib64/gb-runtime-v1"
 RENDERER = "libvirglrenderer.so"
@@ -92,6 +95,12 @@ def arguments(argv):
     p.add_argument("--with-peripherals", action="store_true",
                    help="17ef:6271 KL + IDC and 17ef:61a1 button KL")
     p.add_argument("--with-bluetooth", action="store_true", help="A2DP and LE Audio profiles/offload only")
+    p.add_argument("--with-row-dtb", action="store_true",
+                   help="restore ROW region_country in all 6 vendor_boot DTBs (18 bytes) for global ROW tablets")
+    p.add_argument("--with-landscape-boot", action="store_true",
+                   help="rotate bootanimation to landscape and unlock SetupWizard rotation")
+    p.add_argument("--with-offline-oobe", action="store_true",
+                   help="allow offline OOBE setup without donor OTA network lock")
     p.add_argument("--with-virglrenderer", type=Path, metavar="LIBVIRGLRENDERER.SO")
     p.add_argument("--with-4g-vm", dest="vm", nargs=3, type=Path, metavar=("IMAGE", "CROSVM", "ADAPTER"),
                    help="indivisible 4096 MiB bundle, crosvm must include the matching shim")
@@ -105,7 +114,9 @@ def arguments(argv):
     a = p.parse_args(argv)
     if not a.plan and not a.out:
         p.error("--out is required unless --plan is used")
-    if not a.plan and not any((a.with_peripherals, a.with_bluetooth, a.with_virglrenderer, a.vm)):
+    if not a.plan and not any((a.with_peripherals, a.with_bluetooth, a.with_row_dtb,
+                               a.with_landscape_boot, a.with_offline_oobe,
+                               a.with_virglrenderer, a.vm)):
         p.error("choose at least one --with-* option for a custom release")
     if a.version is None:
         a.version = 4 if a.vm else 3 if a.with_virglrenderer else 2
@@ -459,18 +470,51 @@ def peripheral_files(read, work, shared_idc):
     return changes
 
 
-def bluetooth_inputs():
+def _load_product_patches(selected, label="product build.prop"):
     patches = {}
-    for name in BT:
-        path = PATCH / "bluetooth" / (name + ".patch")
+    for name, path in selected:
         regular(path, 65536)
         data = path.read_bytes()
         stats = output("git", "apply", "--no-index", "--numstat", "-", input=data, cwd=ROOT)
         require(re.fullmatch(rb"\d+\t\d+\tproduct/etc/build\.prop\n", stats)
                 and data.startswith(b"--- a/product/etc/build.prop\n+++ b/product/etc/build.prop\n@@ "),
-                f"unexpected Bluetooth patch: {name}")
+                f"unexpected {label} patch: {name}")
         patches[name] = data
     return patches
+
+
+def bluetooth_inputs():
+    return _load_product_patches([(name, PATCH / "bluetooth" / (name + ".patch")) for name in BT], "Bluetooth")
+
+
+def product_prop_inputs(a):
+    patches = bluetooth_inputs() if a.with_bluetooth else {}
+    extra = []
+    if a.with_offline_oobe:
+        extra.append(("oobe-offline", PATCH / "product/oobe-offline.patch"))
+    if a.with_landscape_boot:
+        extra.append(("landscape-boot", PATCH / "product/landscape-boot.patch"))
+    patches.update(_load_product_patches(extra))
+    return patches
+
+
+def patch_vendor_boot_row_dtb(vendor_boot, limit):
+    data = bytearray(vendor_boot.read_bytes())
+    require(filesystem(data[:PAGE]) == "Android vendor_boot v4", "expected Android vendor_boot v4")
+    page_sz = struct.unpack_from("<I", data, 12)[0]
+    ramdisk_sz = struct.unpack_from("<I", data, 24)[0]
+    hdr_sz, dtb_sz = struct.unpack_from("<2I", data, 2096)
+    dtb_off = ((hdr_sz + page_sz - 1) // page_sz) * page_sz + ((ramdisk_sz + page_sz - 1) // page_sz) * page_sz
+    require(dtb_off == ROW_DTB_OFFSET and dtb_sz == ROW_DTB_SIZE and dtb_off + dtb_sz <= len(data),
+            f"unexpected vendor_boot DTB geometry ({dtb_off}, {dtb_sz})")
+    for rel in ROW_REGION_OFFSETS:
+        pos = dtb_off + rel
+        require(data[pos:pos + 4] == b"PRC\x00",
+                f"expected PRC\\0 at vendor_boot DTB offset {rel}")
+        data[pos:pos + 3] = b"ROW"
+    check_size("vendor_boot", len(data), limit)
+    vendor_boot.write_bytes(data)
+    return {"dtb_region_country_row": sha(data)}
 
 
 def bluetooth_files(read, work, patches):
@@ -903,9 +947,12 @@ def main(argv):
     if a.with_peripherals:
         edits["system"] = peripheral_inputs()
         print("system: 17ef:6271 keyboard KL + shared IDC, 17ef:61a1 BLE pen button KL")
-    if a.with_bluetooth:
-        edits["product"] = bluetooth_inputs()
-        print("product: " + ", ".join(BT))
+    product_patches = product_prop_inputs(a)
+    if product_patches:
+        edits["product"] = product_patches
+        print("product: " + ", ".join(product_patches))
+    if a.with_row_dtb:
+        print("vendor_boot: restore ROW region_country in 6 DTBs (18 bytes)")
     if native:
         edits["system_ext"] = native
         print("system_ext: update runtime, both bundle inventories and gb-terminal-mount")
@@ -930,9 +977,12 @@ def main(argv):
             print("Plan verified (9/9). No output images written. Final EROFS fit is checked during the build.")
             return
         changes = {}
-        with erofs_tools() as docker:
-            for name, inputs in edits.items():
-                changes[name] = edit_erofs(docker, work, name, inputs, limits[name])
+        if edits:
+            with erofs_tools() as docker:
+                for name, inputs in edits.items():
+                    changes[name] = edit_erofs(docker, work, name, inputs, limits[name])
+        if a.with_row_dtb:
+            changes["vendor_boot"] = patch_vendor_boot_row_dtb(work / "vendor_boot.img", limits["vendor_boot"])
         if a.vm:
             replace_kernel(work / "boot.img", native["Image"], limits["boot"])
             changes["boot"] = {"Image": sha(native["Image"])}

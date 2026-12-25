@@ -1,0 +1,9 @@
+--- a/product/etc/build.prop
++++ b/product/etc/build.prop
+@@ -203,4 +203,5 @@
+ persist.vendor.desktop.diagnostics.record.enable=true
+ remote_provisioning.tee.rkp_only=1
+-ro.setupwizard.require_network=any
++# Allow offline initial setup so OOBE does not trap TB710FU on donor OTAs.
++ro.setupwizard.enable_bypass=true
+ remote_provisioning.hostname=remoteprovisioning.googleapis.com
