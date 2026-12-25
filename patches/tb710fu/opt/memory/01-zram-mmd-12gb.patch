@@ -1,0 +1,13 @@
+--- a/system/build.prop
++++ b/system/build.prop
+@@ -145,6 +145,6 @@
+ mmd.zram.enabled=true
+-mmd.zram.size=150%
+-mmd.zram.writeback.enabled=true
+-mmd.zram.writeback.use_nr_tags_prop=true
+-mmd.zram.recompression.enabled=true
++mmd.zram.size=50%
++mmd.zram.writeback.enabled=false
++mmd.zram.writeback.use_nr_tags_prop=false
++mmd.zram.recompression.enabled=false
+ mmd.zram.writeback.device_size=8589934592

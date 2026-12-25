@@ -1,0 +1,81 @@
+--- a/system/etc/init/gscutil.rc
++++ b/system/etc/init/gscutil.rc
+@@ -11,12 +11,14 @@
+ # See the License for the specific language governing permissions and
+ # limitations under the License.
+ 
+-on post-fs
+-    mkdir /metadata/gscutil 775 hsm hsm
+-    wait /dev/tpm0 10
+-    exec - hsm hsm -- /system/bin/gscutil --direct-gsc \
+-        perform-os-startup \
+-        --fw-zip-mp /system/etc/security/gsc.zip \
+-        --fw-zip-prepvt /system/etc/security/gsc.prepvt.zip \
+-        --metadata /metadata/gscutil/gsc_update \
+-        --use-memfd
++# TB710FU port: no /dev/tpm0 or Google Security Chip (GSC) hardware.
++# Avoid blocking post-fs for 10s waiting on /dev/tpm0 every boot.
++#on post-fs
++#    mkdir /metadata/gscutil 775 hsm hsm
++#    wait /dev/tpm0 10
++#    exec - hsm hsm -- /system/bin/gscutil --direct-gsc \
++#        perform-os-startup \
++#        --fw-zip-mp /system/etc/security/gsc.zip \
++#        --fw-zip-prepvt /system/etc/security/gsc.prepvt.zip \
++#        --metadata /metadata/gscutil/gsc_update \
++#        --use-memfd
+--- a/system/etc/init/check_tpm_clear.rc
++++ b/system/etc/init/check_tpm_clear.rc
+@@ -11,10 +11,11 @@
+ # See the License for the specific language governing permissions and
+ # limitations under the License.
+ 
+-on early-fs
+-    mkdir /metadata/hwsec_metadata 775 root root
+-
+-# Write to hwsec-ownership-id to /metadata/hwsec_metadata/hwsec-ownership-id
+-# when we have a successful mount
+-on post-fs-data
+-    exec_background -- /system/bin/check_tpm_clear
++# TB710FU port: no TPM / hwsec hardware; skip check_tpm_clear probe.
++#on early-fs
++#    mkdir /metadata/hwsec_metadata 775 root root
++#
++## Write to hwsec-ownership-id to /metadata/hwsec_metadata/hwsec-ownership-id
++## when we have a successful mount
++#on post-fs-data
++#    exec_background -- /system/bin/check_tpm_clear
+--- a/system/etc/init/ec_crash_collector.rc
++++ b/system/etc/init/ec_crash_collector.rc
+@@ -4,6 +4,8 @@
+     user system
+     group system cros_ec
+     oneshot
++    disabled
+ 
+-on property:sys.boot_completed=1
+-    start ec_crash_collector
++# TB710FU port: no Chrome EC (cros_ec) device present.
++#on property:sys.boot_completed=1
++#    start ec_crash_collector
+--- a/system/etc/init/udsattestation.rc
++++ b/system/etc/init/udsattestation.rc
+@@ -14,5 +14,7 @@
+ service android.system.desktop.security.udsattestation /system/bin/udsattestation
+     class main
+     oneshot
++    # TB710FU port: no ChromeOS GSC/TPM; keep binary intact but skip auto-start.
++    disabled
+     user hsm
+     group hsm inet
+--- a/system/build.prop
++++ b/system/build.prop
+@@ -135,6 +135,7 @@
+ persist.messages.tablet.remote_mode.enabled=true
+ persist.messages.tablet.only_show_remote_mode_screen.enabled=true
+-trusty.security_vm.enabled=1
++# TB710FU port: QTI KeyMint/Gatekeeper HALs are used; skip donor Trusty security VM.
++trusty.security_vm.enabled=0
+ ro.boot.hypervisor.vm.supported=1
+ ro.boot.hypervisor.version=0.0.1
+ ro.prefetch_boot.enabled=true

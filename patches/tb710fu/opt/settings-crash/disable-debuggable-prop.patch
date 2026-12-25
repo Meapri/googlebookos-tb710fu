@@ -1,0 +1,9 @@
+--- a/system_ext/etc/build.prop
++++ b/system_ext/etc/build.prop
+@@ -46,6 +46,3 @@
+ ro.telephony.sim_slots.count=2
+ telephony.active_modems.max_count=2
+ # end of file
+-
+-# Preserve existing TB710FU diagnostic boot integration.
+-ro.debuggable=1

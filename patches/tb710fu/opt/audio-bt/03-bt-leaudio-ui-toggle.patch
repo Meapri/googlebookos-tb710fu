@@ -1,0 +1,10 @@
+--- a/product/etc/build.prop
++++ b/product/etc/build.prop
+@@ -73,5 +73,5 @@
+ # Let Lenovo vendor properties select LE Audio profiles. Keep offload separate.
+-persist.bluetooth.leaudio.toggle_visible=false
++persist.bluetooth.leaudio.toggle_visible=true
+ ro.bluetooth.leaudio.le_audio_connection_by_default=false
+-ro.bluetooth.leaudio_switcher.supported=false
++ro.bluetooth.leaudio_switcher.supported=true
+ ####################################

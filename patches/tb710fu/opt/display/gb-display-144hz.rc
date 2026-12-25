@@ -1,0 +1,30 @@
+# TB710FU 3200x2000 144Hz SurfaceFlinger WorkDuration & latch tuning (Stage 1)
+# Target path: /system_ext/etc/init/gb-display-144hz.rc
+#
+# Runs in `on early-boot`: strictly AFTER /vendor/build.prop is loaded (whose
+# non-ro debug.sf.* entries would overwrite system/product build.prop) and
+# strictly BEFORE `on boot` starts `class core` (surfaceflinger).
+#
+# Evidence (R2 /system/bin/surfaceflinger + /vendor/build.prop:365-398):
+# 1. /vendor/build.prop hardcodes 60Hz durations (app=11.33ms, sf=5.33ms,
+#    total=16.67ms) identically for late/early/earlyGl, starving 3200x2000
+#    RenderEngine GPU composition (earlyGl) at 144Hz (6.94ms period).
+# 2. Setting app durations to -1 restores AOSP WorkDuration::constructOffsets()
+#    dynamic scaling (app = 1.00 * vsyncDuration across 30/60/90/120/144Hz).
+# 3. Tiered sf durations (4.5ms late / 6.5ms early / 9.5ms earlyGl) cut normal
+#    144Hz HWC latency (11.44ms vs 16.67ms) while giving earlyGl GPU composition
+#    +78% more headroom (9.50ms vs 5.33ms).
+# 4. /vendor/build.prop sets legacy debug.sf.latch_unsignaled=1 (removed in A17
+#    SF) and debug.sf.auto_latch_unsignaled=0 (overriding A17 default 1), plus
+#    debug.sf.predict_hwc_composition_strategy=0 (overriding A17 default 1).
+
+on early-boot
+    setprop debug.sf.use_phase_offsets_as_durations 1
+    setprop debug.sf.late.sf.duration 4500000
+    setprop debug.sf.early.sf.duration 6500000
+    setprop debug.sf.earlyGl.sf.duration 9500000
+    setprop debug.sf.late.app.duration -1
+    setprop debug.sf.early.app.duration -1
+    setprop debug.sf.earlyGl.app.duration -1
+    setprop debug.sf.auto_latch_unsignaled 1
+    setprop debug.sf.predict_hwc_composition_strategy 1

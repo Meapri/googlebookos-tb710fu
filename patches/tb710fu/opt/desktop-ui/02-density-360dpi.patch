@@ -1,0 +1,10 @@
+--- a/product/etc/build.prop
++++ b/product/etc/build.prop
+@@ -199,4 +199,7 @@
+ traced.relay_producer_port=vsock://-1:2010
+ persist.wm.extensions.activity_embedding_guard_with_android_15=false
+ persist.settings.large_screen_opt.enabled=true
++# TB710FU 11.1" 3200x2000 (340 PPI): 360 dpi (2.25x, 1422x889 dp) balances
++# desktop workspace density with touch target size; wins over vendor early-boot 400.
++ro.sf.lcd_density=360
+ ro.boot.vendor.overlay.theme=com.android.internal.systemui.navbar.gestural;com.google.android.systemui.gxoverlay

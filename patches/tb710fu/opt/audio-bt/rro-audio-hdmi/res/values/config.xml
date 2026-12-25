@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Auto-route media audio to USB-C DisplayPort / HDMI on plug-in (ROW parity).
+         R2 framework-res.apk defaults this to true, marking OUT_AUX_DIGITAL non-default. -->
+    <bool name="config_deprioritizeHdmiAudioDefault">false</bool>
+
+    <!-- Expose TB710FU unprocessed-hdr-mic-* PAL capture paths (matches ROW FrameworksResCommon_Sys).
+         R2 FrameworksResCommon_Sys.apk (priority 100) overrides this to false. -->
+    <bool name="config_supportAudioSourceUnprocessed">true</bool>
+</resources>

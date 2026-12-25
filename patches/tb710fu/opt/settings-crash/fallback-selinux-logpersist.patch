@@ -1,0 +1,10 @@
+--- a/system_ext/etc/selinux/system_ext_sepolicy.cil
++++ b/system_ext/etc/selinux/system_ext_sepolicy.cil
+@@ -8279,3 +8279,7 @@
+ (allow gb_qesdsys gb_qesdsys_exec (file (read open getattr map execute entrypoint)))
+ (allow gb_qesdsys zygote_exec (file (execute_no_trans)))
+ (allow gb_qesdsys permissionmgr_service (service_manager (find)))
++
++; Fallback only if ro.debuggable=1 is intentionally kept on a user-policy build.
++; Prevents SettingsGoogle (system_app) crash in AbstractLogpersistPreferenceController.
++(allow system_app logpersistd_logging_prop (property_service (set)))

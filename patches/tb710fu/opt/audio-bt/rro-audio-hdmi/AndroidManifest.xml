@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="org.googlebook.port.tb710fu.audio"
+    android:versionCode="1"
+    android:versionName="1">
+
+    <uses-sdk
+        android:minSdkVersion="37"
+        android:targetSdkVersion="37" />
+
+    <application android:hasCode="false" />
+
+    <overlay
+        android:isStatic="true"
+        android:priority="998"
+        android:targetPackage="android" />
+</manifest>

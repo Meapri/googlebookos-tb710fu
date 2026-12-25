@@ -1,0 +1,10 @@
+--- a/product/etc/build.prop
++++ b/product/etc/build.prop
+@@ -176,4 +176,7 @@
+ remote_provisioning.strongbox.rkp_only=1
+ android.transparency.roots_url=https://android.googleapis.com/attestation/root
+ persist.wm.extensions.enabled=true
++# TB710FU tablet: unblock accelerometer auto-rotation when android.hardware.type.pc
++# is present (DisplayRotation.configure checks config.override_forced_orient=true).
++config.override_forced_orient=true
+ setupwizard.theme=glif_expressive

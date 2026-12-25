@@ -1,0 +1,74 @@
+--- a/product/etc/sysconfig/preinstalled-packages-com.dell.diagnostics.xml
++++ b/product/etc/sysconfig/preinstalled-packages-com.dell.diagnostics.xml
+@@ -17,7 +17,7 @@
+     <install-in-user-type package="com.dell.diagnostics">
+         <!-- TODO: b/492054575 - Remove SYSTEM user after reapir flow migration
+           is completed. -->
+-        <install-in user-type="SYSTEM" />
+-        <install-in user-type="FULL" />
++        <do-not-install-in user-type="SYSTEM" />
++        <do-not-install-in user-type="FULL" />
+     </install-in-user-type>
+ </config>
+--- a/product/etc/sysconfig/preinstalled-packages-com.dell.luxsharerma.xml
++++ b/product/etc/sysconfig/preinstalled-packages-com.dell.luxsharerma.xml
+@@ -17,7 +17,7 @@
+     <install-in-user-type package="com.dell.luxsharerma">
+         <!-- TODO: b/492054575 - Remove SYSTEM user after reapir flow migration
+           is completed. -->
+-        <install-in user-type="SYSTEM" />
+-        <install-in user-type="FULL" />
++        <do-not-install-in user-type="SYSTEM" />
++        <do-not-install-in user-type="FULL" />
+     </install-in-user-type>
+ </config>
+--- a/product/etc/sysconfig/preinstalled-packages-com.dell.supportassist.alos.xml
++++ b/product/etc/sysconfig/preinstalled-packages-com.dell.supportassist.alos.xml
+@@ -15,6 +15,7 @@
+ -->
+ <config>
+     <install-in-user-type package="com.dell.supportassist.alos">
+-        <install-in user-type="FULL" />
++        <do-not-install-in user-type="SYSTEM" />
++        <do-not-install-in user-type="FULL" />
+     </install-in-user-type>
+ </config>
+--- a/product/etc/sysconfig/preinstalled-packages-glowbar_disco.xml
++++ b/product/etc/sysconfig/preinstalled-packages-glowbar_disco.xml
+@@ -16,7 +16,7 @@
+ -->
+ <config>
+     <install-in-user-type package="com.google.desktop.glowbar">
+-        <install-in user-type="FULL" />
++        <do-not-install-in user-type="FULL" />
+         <do-not-install-in user-type="SYSTEM" />
+     </install-in-user-type>
+ </config>
+--- a/product/etc/sysconfig/preinstalled-packages-merged-product.xml
++++ b/product/etc/sysconfig/preinstalled-packages-merged-product.xml
+@@ -6,18 +6,19 @@
+         <install-in user-type="android.os.usertype.profile.MANAGED" />
+     </install-in-user-type>
+     <install-in-user-type package="com.dell.diagnostics">
+-        <install-in user-type="SYSTEM" />
+-        <install-in user-type="FULL" />
++        <do-not-install-in user-type="SYSTEM" />
++        <do-not-install-in user-type="FULL" />
+     </install-in-user-type>
+     <install-in-user-type package="com.dell.luxsharerma">
+-        <install-in user-type="SYSTEM" />
+-        <install-in user-type="FULL" />
++        <do-not-install-in user-type="SYSTEM" />
++        <do-not-install-in user-type="FULL" />
+     </install-in-user-type>
+     <install-in-user-type package="com.dell.supportassist.alos">
+-        <install-in user-type="FULL" />
++        <do-not-install-in user-type="SYSTEM" />
++        <do-not-install-in user-type="FULL" />
+     </install-in-user-type>
+     <install-in-user-type package="com.google.desktop.glowbar">
+-        <install-in user-type="FULL" />
++        <do-not-install-in user-type="FULL" />
+         <do-not-install-in user-type="SYSTEM" />
+     </install-in-user-type>
+     <install-in-user-type package="com.android.webview">

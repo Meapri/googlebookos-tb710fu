@@ -1,0 +1,7 @@
+--- a/product/etc/build.prop
++++ b/product/etc/build.prop
+@@ -208,2 +208,4 @@
+ ro.audio.dras.audioflinger_input_realtime_priority=1
++# TB710FU ROW parity: allow ADSP compressed audio offload for tracks >= 30s (AOSP default 60s).
++audio.offload.min.duration.secs=30
+ ro.postinstall.fstab.prefix=/product

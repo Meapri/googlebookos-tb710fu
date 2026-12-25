@@ -1,0 +1,42 @@
+# TB710FU Googlebook OS optional touch & 144 Hz input latency tuning.
+# Target: /system_ext/etc/init/gb-tb710fu-touch.rc (or /vendor/etc/init/gb-tb710fu-touch.rc)
+#
+# Evidence:
+# - /vendor/build.prop ships 60 Hz phase durations (11.33ms app + 5.33ms sf = 16.67ms)
+#   and debug.sf.enable_gl_backpressure=1, causing 2.4 VSYNCs of pipeline latency and
+#   GPU stalls on the active 3200x2000 @ 144 Hz (6.944ms) panel.
+# - nt36532_ts.ko initializes ts->edge_reject=0 (Portrait 0 deg) and ts->report_threshold=0
+#   (FW cmd 0x75 0x02), and no R2 service calls Lenovo's ITouchscreen AIDL HAL.
+# - nvt_restore_cmd_func() in nt36532_ts.ko automatically replays these stored fields
+#   on every display resume and ESD recovery, so writing them once after boot persists.
+
+on post-fs-data
+    # Override 60 Hz SF phase durations before surfaceflinger starts (144 Hz period = 6.944 ms).
+    # Total app+sf budget: 9.5 ms (1.37 VSYNCs) vs stock vendor 16.67 ms (2.40 VSYNCs).
+    setprop debug.sf.enable_gl_backpressure 0
+    setprop debug.sf.late.app.duration 6000000
+    setprop debug.sf.early.app.duration 6000000
+    setprop debug.sf.earlyGl.app.duration 6500000
+    setprop debug.sf.late.sf.duration 3500000
+    setprop debug.sf.early.sf.duration 3500000
+    setprop debug.sf.earlyGl.sf.duration 4500000
+
+    # Match permissions of other Novatek proc nodes (vendor rc only chmod'd a subset).
+    chmod 0660 /proc/report_threshold
+    chmod 0660 /proc/game_edge
+
+on property:sys.boot_completed=1
+    # Align Novatek firmware edge rejection to primary landscape orientation:
+    # 0=0deg (0xBA), 1=90deg Right-Up (0xBC), 2=180deg (0xBD), 3=270deg Left-Up (0xBB).
+    # Matches ro.surface_flinger.primary_display_orientation=ORIENTATION_270 in init.target.rc.
+    write /proc/panel_direction 3
+
+    # Lower firmware movement/tap report threshold for snappier taps & small drags:
+    # 0->[0x75,0x02] (default), 1->[0x75,0x01] (most sensitive), 2->0x03, 3->0x04.
+    write /proc/report_threshold 1
+
+    # Opt-in firmware palm/corner rejection knobs (leave at 0 until A/B verified live):
+    # /proc/game_mode (ITouchscreen::setBigPalm): 0..5 -> [0x79, {0,2,4,1,3,5}]
+    # write /proc/game_mode 1
+    # /proc/game_edge (ITouchscreen::setCornerInhibition): 0..3 -> [0x7f, 0x02, val]
+    # write /proc/game_edge 1

@@ -1,0 +1,42 @@
+# Install target: /product/etc/init/gb-tb710fu-wifi-only-ims-override.rc
+#
+# Lenovo TB710FU is a Wi-Fi-only tablet (ro.baseband=apq, ro.radio.noril=yes,
+# ro.vendor.config.lgsi.device.nettype=wifi). Stock init.class_main.sh stops
+# vendor.qcrild{,2,3} on apq targets, but leaves cellular IMS and IPA modem
+# diag daemons active in class main, generating repeated IWLAN service wait
+# warnings and unnecessary wakeups.
+#
+# Placed in /product/etc/init/ (parsed after /vendor/etc/init/) so vendor.img
+# remains unmodified. Preserve original executables and credentials; only omit
+# automatic class_start. vendor.cnd is intentionally left untouched to avoid
+# risking QTI Wi-Fi connectivity regressions.
+
+service vendor.imsdaemon /vendor/bin/imsdaemon
+    override
+    class main
+    user radio
+    socket ims_datad stream 0660 system radio
+    group radio wifi inet vendor_qti_diag log
+    disabled
+
+service vendor.ims-dataservice-daemon /vendor/bin/ims-dataservice-daemon
+    override
+    class main
+    user radio
+    group radio inet vendor_qti_diag log
+    disabled
+
+service vendor.ims_rtp_daemon /vendor/bin/ims_rtp_daemon
+    override
+    class main
+    user radio
+    group radio vendor_qti_diag inet log drmrpc
+    disabled
+
+service vendor.ipacm-diag /system/vendor/bin/ipacm-diag
+    override
+    class main
+    user radio
+    socket ipacm_log_file dgram 660 radio radio
+    group radio diag oem_2901
+    disabled

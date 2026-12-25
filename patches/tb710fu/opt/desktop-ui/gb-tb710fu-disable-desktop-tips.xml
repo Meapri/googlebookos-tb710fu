@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- TB710FU port (optional): suppress Google Desktop Tips (com.google.android.desktop.tips),
+     which rendered 23,895 frames with 60.07% jank and 23% CPU usage in live TB710FU testing.
+     Target path: /product/etc/sysconfig/gb-tb710fu-disable-desktop-tips.xml -->
+<config>
+    <component-override package="com.google.android.desktop.tips">
+        <component class="com.google.android.desktop.tips.fortnite.main.MainActivity" enabled="false" />
+        <component class="com.google.android.desktop.tips.fortnite.deeplink.DeepLinkGateway" enabled="false" />
+        <component class="com.google.android.desktop.tips.fortnite.main.tab.perks.PerksDeepLink" enabled="false" />
+        <component class="com.google.android.desktop.tips.fortnite.widget.ProductivityWidgetReceiver" enabled="false" />
+        <component class="com.google.android.desktop.tips.fortnite.widget.ProductivityWidgetUIRefreshReceiver" enabled="false" />
+        <component class="com.google.android.desktop.tips.fortnite.widget.ProductivityWidgetDataRefreshReceiver" enabled="false" />
+        <component class="androidx.glance.appwidget.GlanceRemoteViewsService" enabled="false" />
+        <component class="androidx.work.impl.background.systemjob.SystemJobService" enabled="false" />
+    </component-override>
+    <initial-package-state package="com.google.android.desktop.tips" stopped="true" />
+    <install-in-user-type package="com.google.android.desktop.tips">
+        <do-not-install-in user-type="FULL" />
+    </install-in-user-type>
+</config>

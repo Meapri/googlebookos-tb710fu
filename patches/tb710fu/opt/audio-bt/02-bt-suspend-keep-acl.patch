@@ -1,0 +1,13 @@
+--- a/product/etc/build.prop
++++ b/product/etc/build.prop
+@@ -150,6 +150,6 @@
+ # Bluetooth adapter suspend management
+-bluetooth.power.suspend.disconnect_acl.enabled=true
+-bluetooth.power.suspend.scan_mode_none.enabled=true
+-bluetooth.power.suspend.stop_le_scan.enabled=true
+-bluetooth.power.suspend.pause_advertisement.enabled=true
++bluetooth.power.suspend.disconnect_acl.enabled=false
++bluetooth.power.suspend.scan_mode_none.enabled=false
++bluetooth.power.suspend.stop_le_scan.enabled=false
++bluetooth.power.suspend.pause_advertisement.enabled=false
+ # Sysprop: Bluetooth wakelock timeout at resume

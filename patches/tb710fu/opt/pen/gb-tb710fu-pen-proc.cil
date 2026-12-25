@@ -1,0 +1,19 @@
+; Narrow procfs labels for Lenovo TB710FU NT36532 stylus activation by init.
+; Follows the exact R2 system_ext_sepolicy.cil pattern of gb_vm_compact_proc
+; (patches/tb710fu/terminal-compact-policy.cil):
+;   - init never gains write access to generic u:object_r:proc:s0
+;   - shell and apps gain no read or write access to these proc nodes
+;   - vendor_init keeps setattr/open via plat_sepolicy.cil base_typeattr_1131 (fs_type),
+;     so vendor.lenovo.hardware.touchscreen-service.rc chown/chmod continues to succeed.
+;
+; Append to: /system_ext/etc/selinux/system_ext_sepolicy.cil
+(type gb_nvt_pen_proc)
+(roletype object_r gb_nvt_pen_proc)
+(typeattributeset fs_type (gb_nvt_pen_proc))
+(typeattributeset proc_type (gb_nvt_pen_proc))
+(genfscon proc /pen_type (u object_r gb_nvt_pen_proc ((s0) (s0))))
+(genfscon proc /support_pen (u object_r gb_nvt_pen_proc ((s0) (s0))))
+(genfscon proc /haptics (u object_r gb_nvt_pen_proc ((s0) (s0))))
+(allow init gb_nvt_pen_proc (file (open getattr write)))
+; Permit adb shell ls -Z label verification only; no shell open/read/write.
+(allow shell gb_nvt_pen_proc (file (getattr)))

@@ -1,0 +1,11 @@
+--- a/product/etc/build.prop
++++ b/product/etc/build.prop
+@@ -219,4 +219,8 @@
+ bluetooth.profile.pbap.server.enabled=true
+ bluetooth.profile.bas.client.enabled=true
+ bluetooth.device_id.vendor_id=0x001D
++# TB710FU: keep vendor primary_display_orientation=ORIENTATION_270 intact for touch/pen axes;
++# rotate bootanimation + initial DisplayRotation to landscape (+90 deg) and unlock SUW rotation.
++ro.bootanim.set_orientation_logical_0=ORIENTATION_90
++ro.setupwizard.rotation_locked=false
+ # end of file

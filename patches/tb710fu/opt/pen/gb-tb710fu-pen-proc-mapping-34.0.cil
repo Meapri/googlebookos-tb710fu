@@ -1,0 +1,7 @@
+; Optional versioned mapping companion for gb-tb710fu-pen-proc.cil.
+; Preserves vendor_sepolicy.cil access for hal_lenovotouchscreen_default
+; (ITouchscreen/default AIDL) and vendor_init_34_0 after genfscon relabels
+; /proc/{pen_type,support_pen,haptics} from proc to gb_nvt_pen_proc.
+;
+; Append to: /system_ext/etc/selinux/mapping/34.0.cil
+(typeattributeset proc_34_0 (gb_nvt_pen_proc))

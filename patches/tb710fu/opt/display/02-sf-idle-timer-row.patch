@@ -1,0 +1,13 @@
+--- a/system/build.prop
++++ b/system/build.prop
+@@ -130,7 +130,9 @@
+ fw.user.log_non_compliance=1
+ fw.user.log_hsu_notification_title=true
+ persist.sys.settings.enable_desktop_ui=true
+-ro.surface_flinger.set_idle_timer_ms=1000
++# TB710FU 144Hz: align idle/imminent timers with stock ROW 059 (/system/build.prop:284-285).
++ro.surface_flinger.set_idle_timer_ms=2000
++ro.surface_flinger.display_update_imminent_timeout_ms=1000
+ software_update_preference_visibility=true
+ persist.messages.tablet.remote_mode.enabled=true
+ persist.messages.tablet.only_show_remote_mode_screen.enabled=true

@@ -1,0 +1,36 @@
+--- a/system/build.prop
++++ b/system/build.prop
+@@ -185,4 +185,9 @@
+ # https://issuetracker.google.com/issues/398591036 with alias 5
+ # https://issuetracker.google.com/issues/452390376 with alias 6
+ ro.build.backported_fixes.alias_bitset.long_list=114
++# TB710FU power/thermal tuning:
++# Match stock 059 ROW (system/build.prop:270,193): avoid RenderEngine GPU blur
++# passes on desktop windows/shade and enable charger-mode suspend.
++ro.surface_flinger.supports_background_blur=0
++ro.charger.enable_suspend=1
+ # end of file
+--- a/product/etc/build.prop
++++ b/product/etc/build.prop
+@@ -200,7 +200,8 @@
+ persist.wm.extensions.activity_embedding_guard_with_android_15=false
+ persist.settings.large_screen_opt.enabled=true
+ ro.boot.vendor.overlay.theme=com.android.internal.systemui.navbar.gestural;com.google.android.systemui.gxoverlay
+-persist.vendor.desktop.diagnostics.record.enable=true
++# TB710FU port: Dell Mica VendorServiceabilityService is absent; stop diagnostics recording.
++persist.vendor.desktop.diagnostics.record.enable=false
+ remote_provisioning.tee.rkp_only=1
+ ro.setupwizard.require_network=any
+ remote_provisioning.hostname=remoteprovisioning.googleapis.com
+@@ -219,4 +220,11 @@
+ bluetooth.profile.pbap.server.enabled=true
+ bluetooth.profile.bas.client.enabled=true
+ bluetooth.device_id.vendor_id=0x001D
++# TB710FU SurfaceFlinger ADPF & GPU composition tuning:
++# - Enable ADPF CPU hint sessions to QTI IPower v4 HAL.
++# - Enable static desktop layer caching to reduce RenderEngine GPU recomposition.
++# - Give GPU client composition 8.33 ms lead time (up from vendor 5.33 ms) without adding HWC latency.
++debug.sf.enable_adpf_cpu_hint=1
++debug.sf.enable_layer_caching=1
++debug.sf.earlyGl.sf.duration=8333333
+ # end of file

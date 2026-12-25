@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Match stock ROW 059 framework-res.apk (R2 defaults both to false):
+         allow 180-degree reverse-landscape rotation and lockscreen rotation on TB710FU. -->
+    <bool name="config_allowAllRotations">true</bool>
+    <bool name="config_enableLockScreenRotation">true</bool>
+</resources>

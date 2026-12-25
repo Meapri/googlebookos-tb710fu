@@ -1,0 +1,26 @@
+--- a/system_ext/etc/init/gb-tb710fu-qesdsys-host.rc
++++ b/system_ext/etc/init/gb-tb710fu-qesdsys-host.rc
+@@ -1,6 +1,6 @@
+ # Candidate integration; requires qesdsys-host-v2.cil, original signed stock APK,
+ # original framework VINTF fragment, and the owner-built host.jar. No APK install.
+-on property:sys.boot_completed=1 && property:ro.build.fingerprint=Dell/mica/mica:17/CL3B.260622.273.R1/16471258:user/release-keys && property:ro.vendor.build.fingerprint=Lenovo/TB710FU/TB710FU:16/BP2A.250605.031.A3/ZUI_17.5.04.059_260327_ROW:user/release-keys
++on property:sys.boot_completed=1 && property:ro.build.fingerprint=Dell/mica/mica:17/CL3B.260622.276.R2/16560795:user/release-keys && property:ro.product.vendor.device=TB710FU && property:ro.vendor.build.version.incremental=TB710FU_ROW_OPEN_USER_Q00019.0_A16_ZUI_17.5.04.059_ST_260327
+     start gb-qesdsys
+ 
+ service gb-qesdsys /system_ext/bin/gb-qesdsys
+@@ -13,6 +13,6 @@
+     oneshot
+ 
+ # Owner diagnostic retry for this fixed service, preserving init/UID policy.
+-on property:debug.gb.qesdsys=1 && property:sys.boot_completed=1 && property:ro.build.fingerprint=Dell/mica/mica:17/CL3B.260622.273.R1/16471258:user/release-keys && property:ro.vendor.build.fingerprint=Lenovo/TB710FU/TB710FU:16/BP2A.250605.031.A3/ZUI_17.5.04.059_260327_ROW:user/release-keys
++on property:debug.gb.qesdsys=1 && property:sys.boot_completed=1 && property:ro.build.fingerprint=Dell/mica/mica:17/CL3B.260622.276.R2/16560795:user/release-keys && property:ro.product.vendor.device=TB710FU && property:ro.vendor.build.version.incremental=TB710FU_ROW_OPEN_USER_Q00019.0_A16_ZUI_17.5.04.059_ST_260327
+     setprop debug.gb.qesdsys 0
+     start gb-qesdsys
+--- a/system_ext/bin/gb-qesdsys
++++ b/system_ext/bin/gb-qesdsys
+@@ -5,4 +5,4 @@
+ export CLASSPATH=/system_ext/framework/gb-qesdsys-host.jar
+ export LD_LIBRARY_PATH=/system_ext/lib64/gb-qesdsys
+ /system/bin/log -p i -t GB-QESDSYS "trusted launcher entered; fixed private runtime selected" || :
+-exec /system/bin/app_process64 -Ximage:/system_ext/gb-qesdsys/no-boot-image.art -Xnoimage-dex2oat -Xusejit:false -Xint /system/bin --nice-name=gb-qesdsys org.googlebook.port.qesdsys.QesdSysHost /system_ext/gb-qesdsys/FrameworksUtilsSysService.apk e7de3d389b3a04b7cba5ae7007cc3e7e30091e9d5e17573e171039e5165570a8 Dell/mica/mica:17/CL3B.260622.273.R1/16471258:user/release-keys
++exec /system/bin/app_process64 -Ximage:/system_ext/gb-qesdsys/no-boot-image.art -Xnoimage-dex2oat -Xusejit:false -Xint /system/bin --nice-name=gb-qesdsys org.googlebook.port.qesdsys.QesdSysHost /system_ext/gb-qesdsys/FrameworksUtilsSysService.apk e7de3d389b3a04b7cba5ae7007cc3e7e30091e9d5e17573e171039e5165570a8 Dell/mica/mica:17/CL3B.260622.276.R2/16560795:user/release-keys

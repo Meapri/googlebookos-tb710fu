@@ -1,0 +1,26 @@
+# Lenovo TB710FU (NT36532) Tab Pen Pro (17ef:61a1 / Parker) activation.
+#
+# Root cause: nt36532_ts.ko initializes ts->support_pen=0 and schedules
+# Boot_Update_Firmware 750 jiffies (~3s) after probe, which explicitly calls
+# nvt_support_pen_set(0) ({0x7b, 0x00}). Without userspace re-enabling pen mode,
+# the touch IC rejects stylus coordinates and emits 128 Hz "Enter stylus mode"
+# (EV_KEY 249) packets while keeping NVTCapacitivePen ABS_PRESSURE capped at 4095.
+#
+# Timing: wait for sys.boot_completed=1 so Boot_Update_Firmware has finished.
+# Values match stock ZUI 17.5.04.059 BluetoothPenConnectPolicy + ZuiPenHapticPolicy:
+#   /proc/pen_type    <- 5  ({0x7b, 0x04, 0x05}: Parker / Lenovo Tab Pen Pro 0x61A1)
+#   /proc/support_pen <- 1  ({0x7b, 0x01}: enable active stylus; restored on resume)
+#   /proc/haptics     <- 1  ({0x7c, 0x01}: reconfigures ABS_PRESSURE 4095 -> 8191)
+#
+# For Lenovo Tab Pen Plus (17ef:617f / Picasso), use pen_type=2 and haptics=0.
+# Screen-off pen wakeup (/proc/pen_wakeup_mode, /proc/pen_wakeup_switch) remains 0
+# to match stock pen_config.xml defaults and avoid suspend power draw.
+#
+# Target path: /system_ext/etc/init/gb-tb710fu-pen-enable.rc
+# Requires:    gb-tb710fu-pen-proc.cil in /system_ext/etc/selinux/system_ext_sepolicy.cil
+#              (and optionally gb-tb710fu-pen-proc-mapping-34.0.cil in
+#              /system_ext/etc/selinux/mapping/34.0.cil to retain vendor HAL access).
+on property:sys.boot_completed=1
+    write /proc/pen_type 5
+    write /proc/support_pen 1
+    write /proc/haptics 1

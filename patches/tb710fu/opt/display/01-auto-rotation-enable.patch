@@ -1,0 +1,12 @@
+--- a/system/build.prop
++++ b/system/build.prop
+@@ -164,6 +164,9 @@
+ ro.khungtask.enable=true
+ apexd.config.erofs_file_backed_mount.use_dio=true
+ persist.sys.sf.color_saturation=1.0
++# TB710FU tablet: android.hardware.type.pc sets DisplayRotation.mDefaultFixedToUserRotation=true;
++# override forced user-rotation lock so accelerometer auto-rotation works while keeping Desktop Mode.
++config.override_forced_orient=true
+ bluetooth.hfp.software_datapath.enabled=false
+ bluetooth.hfp.swb.supported=false
+ bluetooth.sco.managed_by_audio=false

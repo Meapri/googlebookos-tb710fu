@@ -1,0 +1,13 @@
+--- a/product/etc/build.prop
++++ b/product/etc/build.prop
+@@ -221,3 +221,10 @@
+ bluetooth.device_id.vendor_id=0x001D
+ # end of file
+ 
++# TB710FU 12GB desktop multi-window ART/Dalvik heap tuning (overrides vendor/build.prop)
++dalvik.vm.heapstartsize=16m
++dalvik.vm.heapgrowthlimit=384m
++dalvik.vm.heapsize=768m
++dalvik.vm.heaptargetutilization=0.5
++dalvik.vm.heapminfree=8m
++dalvik.vm.heapmaxfree=48m

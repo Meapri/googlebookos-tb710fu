@@ -1,0 +1,80 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- TB710FU port: disable donor serviceability/diagnostics components that crash
+     without the Dell/mica vendor VendorServiceabilityService HAL, and suppress
+     Dell OEM stubs and the Googlebook lightbar Easter Egg (glowbar_disco).
+     Target path: /product/etc/sysconfig/gb-tb710fu-desktop-bloat-guard.xml -->
+<config>
+    <!-- Stop system_ext serviceability service that expects absent donor vendor
+         EC/GSC/VPD/I2C/Fan backends and vendor.google.desktop.serviceability. -->
+    <component-override package="com.android.desktop.serviceability">
+        <component class="com.android.desktop.serviceability.ServiceabilityService" enabled="false" />
+    </component-override>
+
+    <!-- Stop Factory Diagnostics crashes caused by missing VendorServiceabilityService
+         and hide broken donor factory entry points from Settings/launcher. -->
+    <component-override package="com.google.android.factory.diagnostics">
+        <component class="com.google.android.factory.diagnostics.MainActivity" enabled="false" />
+        <component class="com.google.android.factory.diagnostics.SettingsDiagnosticsActivity" enabled="false" />
+        <component class="com.google.android.factory.diagnostics.SettingsBatteryActivity" enabled="false" />
+        <component class="com.google.android.factory.diagnostics.FactoryKeyboardActivity" enabled="false" />
+        <component class="com.google.android.factory.diagnostics.StubActivity" enabled="false" />
+        <component class="com.google.android.factory.diagnostics.StorageInfoEntryPoint" enabled="false" />
+        <component class="com.google.android.factory.diagnostics.RamInfoEntryPoint" enabled="false" />
+        <component class="com.google.android.factory.diagnostics.CpuInfoEntryPoint" enabled="false" />
+        <component class="com.google.android.factory.diagnostics.HardwareInfoProvider" enabled="false" />
+    </component-override>
+
+    <!-- Disable donor post-manufacturing BOOT_COMPLETED receiver & startup service. -->
+    <component-override package="com.google.android.factory.postmanufacturing">
+        <component class="com.google.android.factory.postmanufacturing.PostmanufacturingBootCompletedReceiver" enabled="false" />
+        <component class="com.google.android.factory.postmanufacturing.PostmanufacturingStartupService" enabled="false" />
+    </component-override>
+
+    <!-- Disable Googlebook LED lightbar Easter Egg (TB710FU has no lightbar). -->
+    <component-override package="com.google.desktop.glowbar">
+        <component class="com.google.desktop.glowbar.MainActivity" enabled="false" />
+        <component class="com.google.desktop.glowbar.LauncherAlias" enabled="false" />
+    </component-override>
+
+    <!-- Disable Dell Mica Play-stub license activities. -->
+    <component-override package="com.dell.diagnostics">
+        <component class="com.pairip.licensecheck.LicenseActivity" enabled="false" />
+    </component-override>
+    <component-override package="com.dell.luxsharerma">
+        <component class="com.pairip.licensecheck.LicenseActivity" enabled="false" />
+    </component-override>
+
+    <!-- Denylist donor-only packages for newly created SYSTEM/FULL users. -->
+    <install-in-user-type package="com.dell.diagnostics">
+        <do-not-install-in user-type="SYSTEM" />
+        <do-not-install-in user-type="FULL" />
+    </install-in-user-type>
+    <install-in-user-type package="com.dell.luxsharerma">
+        <do-not-install-in user-type="SYSTEM" />
+        <do-not-install-in user-type="FULL" />
+    </install-in-user-type>
+    <install-in-user-type package="com.dell.supportassist.alos">
+        <do-not-install-in user-type="SYSTEM" />
+        <do-not-install-in user-type="FULL" />
+    </install-in-user-type>
+    <install-in-user-type package="com.google.desktop.glowbar">
+        <do-not-install-in user-type="SYSTEM" />
+        <do-not-install-in user-type="FULL" />
+    </install-in-user-type>
+    <install-in-user-type package="com.google.android.factory.diagnostics">
+        <do-not-install-in user-type="SYSTEM" />
+        <do-not-install-in user-type="FULL" />
+    </install-in-user-type>
+    <install-in-user-type package="com.google.android.factory.postmanufacturing">
+        <do-not-install-in user-type="SYSTEM" />
+        <do-not-install-in user-type="FULL" />
+    </install-in-user-type>
+    <install-in-user-type package="com.google.android.factory.hwdescriptor">
+        <do-not-install-in user-type="SYSTEM" />
+        <do-not-install-in user-type="FULL" />
+    </install-in-user-type>
+    <install-in-user-type package="vendor.google.desktop.serviceability">
+        <do-not-install-in user-type="SYSTEM" />
+        <do-not-install-in user-type="FULL" />
+    </install-in-user-type>
+</config>

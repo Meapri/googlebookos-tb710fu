@@ -1,0 +1,12 @@
+# TB710FU 144Hz SurfaceFlinger optional Stage 2 A/B experiment: disable GL backpressure
+# Target path: /system_ext/etc/init/gb-display-144hz-nobackpressure.rc
+#
+# Use ONLY after verifying Stage 1 (gb-display-144hz.rc) if `dumpsys SurfaceFlinger`
+# still reports elevated `GPU missed frame count` during heavy desktop/freeform
+# RenderEngine workloads. Disables kBackpressureGpuComposition (default=1 in R2
+# surfaceflinger and /vendor/build.prop:379) so a slight RenderEngine overrun does
+# not force a full 144Hz frame skip; compare GPU missed count and touch latency
+# against Stage 1 before adopting permanently.
+
+on early-boot
+    setprop debug.sf.enable_gl_backpressure 0

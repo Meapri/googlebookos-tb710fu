@@ -1,0 +1,19 @@
+# Zero-SEPolicy alternative for Lenovo TB710FU (NT36532) Tab Pen Pro activation.
+#
+# When installed in /vendor/etc/init/, Android init executes this action in the
+# vendor_init subcontext, which ALREADY holds every required SELinux permission
+# on R2 without modifying any .cil file:
+#   - plat_sepolicy.cil:78166          : allow vendor_init self (capability (dac_override dac_read_search))
+#   - plat_sepolicy.cil:78254 + 84873  : allow vendor_init fs_type (file (read setattr map open))
+#   - plat_sepolicy.cil:78264 + 84871  : allow vendor_init fs_type (dir (read setattr open search))
+#   - vendor_sepolicy.cil:7617         : allow vendor_init_34_0 proc_34_0 (file (write))
+#
+# Timing: wait for sys.boot_completed=1 so nt36532_ts.ko Boot_Update_Firmware
+# (~3s delayed work after probe) has completed its boot-time nvt_support_pen_set(0).
+# Values match stock ZUI 17.5.04.059 for Lenovo Tab Pen Pro (17ef:61a1 / Parker).
+#
+# Target path: /vendor/etc/init/vendor.lenovo.pen-enable.rc
+on property:sys.boot_completed=1
+    write /proc/pen_type 5
+    write /proc/support_pen 1
+    write /proc/haptics 1

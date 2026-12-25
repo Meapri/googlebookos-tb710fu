@@ -1,0 +1,32 @@
+# Minimal Kconfig fragment on top of kernel/arch/arm64/configs/gki_defconfig
+# to reproduce the exact TB710FU Alpha 1 R2 IKCFG_ST ABI surface.
+#
+# Verified against R2 boot.img IKCFG_ST (7,548 lines / 6,001 options) and
+# Stock 059 ROW boot.img IKCFG_ST + 649 .ko instances (453 unique modules).
+#
+# Prerequisites outside .config:
+#   1. Toolchain: AOSP prebuilt clang-r487747c (clang 17.0.2, LLD 17.0.2,
+#      LLVM commit d9f89f4d16663d5012e5c09495f3b30ece3d2362) + pahole >= 1.25
+#      (or AOSP 1.23; avoid Debian pahole 1.24 DW_TAG_label warnings).
+#   2. Kernel release identity (keeps CONFIG_LOCALVERSION="" and
+#      CONFIG_LOCALVERSION_AUTO=y identical to Stock/R2):
+#        printf '%s\n' '-android14-11-g5c2cea985a84' > kernel/.scmversion
+#        export BUILD_NUMBER=13606743
+#   3. KMI symbol whitelist (exact 8,392-symbol union of all 34
+#      kernel/android/abi_gki_aarch64* files -> exact 8,068 vmlinux exports):
+#        abi_symbollist.raw in kernel/ root.
+#   4. Do NOT alter CONFIG_ZRAM=m, CONFIG_ZRAM_WRITEBACK=n, CONFIG_LTO_NONE=y,
+#      CONFIG_CFI_CLANG=y, CONFIG_CFI_PERMISSIVE=n, CONFIG_MODULE_SIG_PROTECT=y.
+
+# Required by R2 virglrenderer/gfxstream GPU zero-copy path (already patched in
+# kernel-source.tar.gz drivers/dma-buf/udmabuf.c, omitted by gki_defconfig).
+CONFIG_UDMABUF=y
+
+# Embed the exact stock GKI public X.509 certificate (1,357-byte DER,
+# serial 5EAEC195A2C96212B3382E94AF928CC7A0D37BB4) so all 60 signed
+# system_dlkm GKI modules pass CONFIG_MODULE_SIG_PROTECT verification.
+CONFIG_MODULE_SIG_KEY="certs/stock-gki-module-cert.pem"
+
+# Enforce exact 8,068-symbol GKI KMI export surface (matching Stock & R2).
+CONFIG_TRIM_UNUSED_KSYMS=y
+CONFIG_UNUSED_KSYMS_WHITELIST="abi_symbollist.raw"

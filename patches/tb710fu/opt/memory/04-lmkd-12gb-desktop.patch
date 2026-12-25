@@ -1,0 +1,12 @@
+--- a/system/build.prop
++++ b/system/build.prop
+@@ -187,3 +187,9 @@
+ ro.build.backported_fixes.alias_bitset.long_list=114
+ # end of file
+ 
++# TB710FU 12GB desktop multitasking LMKD PSI tuning (optional; live-testable via persist.device_config.lmkd_native.*)
++ro.lmk.psi_partial_stall_ms=100
++ro.lmk.psi_complete_stall_ms=700
++ro.lmk.thrashing_limit=100
++ro.lmk.swap_free_low_percentage=10
++ro.lmk.kill_heaviest_task=true
