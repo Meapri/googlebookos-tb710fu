@@ -109,21 +109,14 @@ fn regular_bytes(path: &Path, limit: u64) -> Result<Vec<u8>> {
         before.is_file() && before.len() > 0 && before.len() <= limit,
         "bounded regular observation required"
     );
-    // O_NONBLOCK prevents a raced FIFO from blocking analysis. Resolve flags
-    // through libc so additional Linux host architectures use their own UAPI.
-    #[cfg(target_os = "linux")]
-    let file = {
-        use std::os::unix::fs::OpenOptionsExt;
-        fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(path)?
-    };
-    #[cfg(not(target_os = "linux"))]
-    anyhow::bail!("no-follow bounded observation reader currently requires Linux");
-    #[cfg(target_os = "linux")]
+    #[cfg(not(unix))]
+    anyhow::bail!("no-follow bounded observation reader requires Unix");
+    #[cfg(unix)]
     {
         use std::{io::Read, os::unix::fs::MetadataExt};
+        // The shared opener uses the host's O_NOFOLLOW and O_NONBLOCK, so a
+        // raced leaf symlink or FIFO cannot redirect or block this read.
+        let file = gb_core::open_regular_file(path, fs::OpenOptions::new().read(true))?;
         let opened = file.metadata()?;
         ensure!(
             opened.is_file()
@@ -463,7 +456,9 @@ mod tests {
     use super::*;
 
     fn data() -> (tempfile::TempDir, Request, Value, Value, Vec<Value>) {
-        let dir = tempfile::tempdir().unwrap();
+        // macOS TMPDIR usually starts with the /var symlink. Resolve only
+        // the test root; the validator must still refuse symlinks in pins.
+        let dir = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
         let pin = |name: &str| {
             let path = dir.path().join(name);
             fs::write(&path, b"{} ").unwrap();
@@ -660,6 +655,7 @@ mod tests {
         assert!(observations(&r, &result, &h, &samples).is_err());
     }
 
+    #[cfg(unix)]
     #[test]
     fn verifies_pins_bounds_symlinks_and_noclobber_publication() {
         let (dir, mut r, result, host, samples) = data();
@@ -673,17 +669,29 @@ mod tests {
             pin.sha256 = gb_core::digest(&bytes);
         }
         let output = dir.path().join("validation.json");
-        assert!(inspect_to(&r, &output).is_ok());
+        inspect_to(&r, &output).unwrap();
         assert!(inspect_to(&r, &output).is_err());
-        fs::write(&r.liveness[0].path, b"changed").unwrap();
+
+        // Both names below reach the correctly pinned bytes. A symlink in
+        // an ancestor must be refused even though O_NOFOLLOW only guards the leaf.
+        let link = dir.path().join("symlink");
+        std::os::unix::fs::symlink(&r.runner_result.path, &link).unwrap();
+        let original = std::mem::replace(&mut r.runner_result.path, link);
         assert!(inspect(&r).is_err());
-        #[cfg(unix)]
-        {
-            let link = dir.path().join("symlink");
-            std::os::unix::fs::symlink(&r.runner_result.path, &link).unwrap();
-            r.runner_result.path = link;
-            assert!(inspect(&r).is_err());
-        }
+        let alias = dir.path().join("alias");
+        std::os::unix::fs::symlink(dir.path(), &alias).unwrap();
+        r.runner_result.path = alias.join("result");
+        assert!(inspect(&r).is_err());
+        r.runner_result.path = original;
+        assert!(inspect_to(&r, &alias.join("other.json")).is_err());
+
+        // Change only the encoding: the observation is valid but its pin is stale.
+        fs::write(
+            &r.liveness[0].path,
+            serde_json::to_vec_pretty(&samples[0]).unwrap(),
+        )
+        .unwrap();
+        assert!(inspect(&r).is_err());
         let large = dir.path().join("large");
         fs::write(&large, vec![b' '; 4097]).unwrap();
         assert!(regular_bytes(&large, 4096).is_err());

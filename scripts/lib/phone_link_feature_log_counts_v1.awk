@@ -5,11 +5,15 @@
 # Caller binds current PID/UID/start/boot/APK independently before AND after.
 # Zero counts never establish a feature state, enrollment or absence of errors.
 #
+# Direct V1 invocation requires an awk with native NUL support. Otherwise
+# translate NUL to the forbidden CR before awk, as in the V2 pipeline.
+# The caller must reject any nonzero pipeline status, including tr failure.
 # Producer template (all variables are validated/quoted by the owning caller):
+# set -o pipefail || exit 2
 # { timeout -k 1 5 logcat -d -v raw --pid="$pid" -t 2000 2>/dev/null;
 #   producer_rc=$?;
 #   printf '\nGB_PHONE_LINK_FEATURE_LOG_END_V1 %s %s\n' "$nonce" "$producer_rc";
-# } | LC_ALL=C awk -v frame_nonce="$nonce" -f "$owned_reducer"
+# } | LC_ALL=C tr '\000' '\r' | LC_ALL=C awk -v input_nul_guarded=1 -v frame_nonce="$nonce" -f "$owned_reducer"
 # Do not put the producer in a pipeline before capturing its exit status.
 # This is a bounded retained-log snapshot, not full-history or fresh-event proof.
 BEGIN {
@@ -30,11 +34,13 @@ BEGIN {
     literals["Successfully unregistered initial status listener"] = 6
     literals["Failed to unregister initial status listener"] = 7
     literals["MULTIDEVICE_SYNC is disabled"] = 8
+    nul=sprintf("%c",0)
+    if(length(nul)!=1 && input_nul_guarded!="1") { bad=1;exit 2 }
     if(length(frame_nonce)!=32 || frame_nonce !~ /^[0-9a-f]+$/) { bad=1;exit 2 }
 }
 {
     lines++;bytes+=length($0)+1
-    if(lines>4096 || bytes>262144 || length($0)>8192 || index($0,"\r") || index($0,sprintf("%c",0))) {
+    if(lines>4096 || bytes>262144 || length($0)>8192 || index($0,"\r") || (length(nul)==1 && index($0,nul))) {
         bad=1;exit 2
     }
     last=$0

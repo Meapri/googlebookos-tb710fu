@@ -2,7 +2,6 @@
 """Synthetic raw-message framing/privacy tests; no device or real logs."""
 from pathlib import Path
 import json
-import shlex
 import subprocess
 import unittest
 
@@ -25,11 +24,20 @@ def frame(code=0, nonce=NONCE):
     return 'GB_PHONE_LINK_FEATURE_LOG_END_V1 ' + nonce + ' ' + str(code) + '\n'
 
 
+def capture(text, nonce=NONCE, producer=''):
+    # BSD awk truncates records at NUL. Exercise the real input filter
+    # before attesting to it, and propagate a failure of either stage.
+    command = r'''tr '\000' '\r' | awk -v input_nul_guarded=1 -v frame_nonce="$1" -f "$2"'''
+    if producer:
+        command = producer + ' | ' + command
+    return subprocess.run(['bash', '-o', 'pipefail', '-c', command, 'feature-fixture', nonce, str(SCRIPT)],
+                          input=text, capture_output=True, text=True, timeout=3,
+                          env={'PATH': '/usr/bin:/bin', 'LC_ALL': 'C'})
+
+
 class Tests(unittest.TestCase):
     def reduce(self, text, nonce=NONCE):
-        run = subprocess.run(['awk', '-v', 'frame_nonce=' + nonce, '-f', str(SCRIPT)],
-                             input=text, capture_output=True, text=True, timeout=3,
-                             env={'PATH': '/usr/bin:/bin', 'LC_ALL': 'C'})
+        run = capture(text, nonce)
         self.assertEqual(run.stderr, '')
         value = json.loads(run.stdout)
         self.assertEqual(set(value['counts']), set(LITERALS))
@@ -111,11 +119,9 @@ class Tests(unittest.TestCase):
     def test_real_shell_producer_exit_is_not_masked_by_framing(self):
         # Emulate only the owned producer, not logcat/device I/O. The printf
         # trailer succeeds but must retain the preceding producer's exit7.
-        command = ("{ printf '%s\\n' 'loadInitialFeatureStatus()'; (exit 7); "
-                   "producer_rc=$?; printf '\\nGB_PHONE_LINK_FEATURE_LOG_END_V1 %s %s\\n' "
-                   + shlex.quote(NONCE) + ' "$producer_rc"; } | LC_ALL=C awk -v frame_nonce='
-                   + shlex.quote(NONCE) + ' -f ' + shlex.quote(str(SCRIPT)))
-        run = subprocess.run(['sh', '-c', command], capture_output=True, text=True, timeout=3)
+        producer = r'''{ printf '%s\n' 'loadInitialFeatureStatus()'; (exit 7);
+                        producer_rc=$?; printf '\nGB_PHONE_LINK_FEATURE_LOG_END_V1 %s %s\n' "$1" "$producer_rc"; }'''
+        run = capture('', producer=producer)
         self.assertEqual(run.returncode, 2)
         value = json.loads(run.stdout)
         self.assertEqual(value['status'], 'producer_failed')

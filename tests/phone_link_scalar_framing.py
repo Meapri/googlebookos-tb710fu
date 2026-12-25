@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Synthetic format/producer tests. No device or real notification content."""
 from pathlib import Path
-import importlib.util,json,os,subprocess,tempfile,unittest
+import importlib.util,json,shutil,subprocess,tempfile,unittest
 ROOT=Path(__file__).resolve().parents[1]
 N='0123456789abcdef0123456789abcdef'
 NOTIF=ROOT/'scripts/lib/phone_link_notification_state_v2.awk'
@@ -54,11 +54,27 @@ class Tests(unittest.TestCase):
   r,v=run(ACTIVITY,prefix+'pid=123 userId=11\n'+frame('activity',137));self.assertFalse(v['dump_complete']);self.assertEqual(v['status'],'producer_failed');self.assertEqual(v['owner_running_headers'],0)
  def test_actual_wrapper_unconditional_producer_status_and_private_output_filter(self):
   with tempfile.TemporaryDirectory(prefix='gb-phone-scalar-') as d:
-   d=Path(d);producer=d/'cmd';producer.write_text('#!/bin/sh\n[ "$1 $2 $3" = "notification get '+old.KEY+'" ] || exit 99\nprintf "%s\\n" "error: no active notification matching key: '+old.KEY+'"\nexit 1\n');producer.chmod(0o700)
-   env=dict(PATH=str(d)+':/usr/bin:/bin',LC_ALL='C')
-   r=subprocess.run(['sh',str(WRAPPER),'notification',N,str(NOTIF)],capture_output=True,text=True,timeout=4,env=env);v=json.loads(r.stdout);self.assertEqual(v['status'],'notification_absent');self.assertEqual(v['producer_exit_code'],1);self.assertEqual(r.returncode,2);self.assertEqual(r.stderr,'')
-   producer.write_text('#!/bin/sh\nprintf "%s" '+__import__('shlex').quote(old.record())+'\nexit 0\n');producer.chmod(0o700)
-   r=subprocess.run(['sh',str(WRAPPER),'notification',N,str(NOTIF)],capture_output=True,text=True,timeout=4,env=env);self.assertEqual(json.loads(r.stdout)['state'],'connected');self.assertNotIn('SYNTHETIC PRIVATE',r.stdout);self.assertEqual(r.returncode,0)
+   d=Path(d)
+   fake=ROOT/'crates/gb-framework/tests/support/fake-android.sh'
+   (d/'cmd').symlink_to(fake)
+   env=dict(PATH=str(d)+':/usr/bin:/bin',LC_ALL='C',FAKE_MAIN='11',FAKE_UID='1110128')
+   # Keep the real timeout where available and the outer deadline everywhere.
+   if not shutil.which('timeout',path=env['PATH']):
+    (d/'timeout').symlink_to(fake)
+   def capture(record):
+    return subprocess.run(['sh',str(WRAPPER),'notification',N,str(NOTIF)],
+                          capture_output=True,text=True,timeout=4,env=dict(env,FAKE_NOTIFICATION_RECORD=record))
+   r=capture('')
+   v=json.loads(r.stdout)
+   self.assertEqual(v['status'],'notification_absent')
+   self.assertEqual(v['producer_exit_code'],1)
+   self.assertEqual(r.returncode,2)
+   self.assertEqual(r.stderr,'')
+   r=capture(old.record())
+   self.assertEqual(json.loads(r.stdout)['state'],'connected')
+   self.assertNotIn('SYNTHETIC PRIVATE',r.stdout)
+   self.assertEqual(r.returncode,0)
+   self.assertEqual(r.stderr,'')
  def test_wrapper_refuses_invalid_mode_nonce_and_reducer_before_producer(self):
   for mode,nonce,path in [('other',N,str(NOTIF)),('notification','bad',str(NOTIF)),('notification',N,'relative.awk')]:
    r=subprocess.run(['sh',str(WRAPPER),mode,nonce,path],capture_output=True,text=True,timeout=2);self.assertEqual(r.returncode,2);self.assertEqual(r.stdout,'');self.assertEqual(r.stderr,'')

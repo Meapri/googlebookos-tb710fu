@@ -204,14 +204,30 @@ mod tests {
             },
         };
         let out = d.path().join("candidate");
-        assert!(render(&r, &out).is_err());
+        assert_eq!(
+            render(&r, &out).unwrap_err().to_string(),
+            "matching observed lseek failure required"
+        );
         assert!(!out.exists());
         fs::write(&e, "E fixture: libminijail[7]: blocked syscall: lseek\n")?;
-        assert!(render(&r, &out).is_err()); // Changed evidence is not silently trusted.
+        assert_eq!(
+            render(&r, &out).unwrap_err().to_string(),
+            "input digest differs"
+        );
         r.observation.sha256 = gb_core::hash_file(&e)?;
+        // Keep the evidence and overwrite checks on hosts without renameat2.
+        #[cfg(target_os = "linux")]
         render(&r, &out)?;
-        assert!(render(&r, &out).is_err());
+        #[cfg(not(target_os = "linux"))]
+        {
+            let error = render(&r, &out).unwrap_err();
+            assert!(error.to_string().contains("atomic no-replace publication"));
+            assert!(!out.exists());
+            fs::create_dir(&out)?;
+        }
+        assert_eq!(render(&r, &out).unwrap_err().to_string(), "output exists");
         assert_eq!(fs::read_to_string(&p)?, "read: 1\n");
+        #[cfg(target_os = "linux")]
         assert_eq!(
             fs::read_to_string(out.join("policy"))?
                 .matches("lseek: 1")

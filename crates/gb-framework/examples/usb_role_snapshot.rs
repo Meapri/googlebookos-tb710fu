@@ -48,23 +48,18 @@ fn bounded(path: &Path, limit: u64) -> Result<Vec<u8>> {
         before.is_file() && before.len() > 0 && before.len() <= limit,
         "bounded regular file required"
     );
-    #[cfg(target_os = "linux")]
-    let file = {
-        use std::os::unix::fs::OpenOptionsExt;
-        // Linux UAPI: O_NOFOLLOW | O_NONBLOCK prevents leaf-link/FIFO races.
-        fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(0x20000 | 0x800)
-            .open(path)?
-    };
-    #[cfg(not(target_os = "linux"))]
-    anyhow::bail!("bounded no-follow reader initially supports Linux");
-    #[cfg(target_os = "linux")]
+    #[cfg(not(unix))]
+    anyhow::bail!("bounded no-follow reader requires Unix");
+    #[cfg(unix)]
     {
         use std::{io::Read, os::unix::fs::MetadataExt};
+        let file = gb_core::open_regular_file(path, fs::OpenOptions::new().read(true))?;
         let opened = file.metadata()?;
         ensure!(
-            opened.is_file() && opened.dev() == before.dev() && opened.ino() == before.ino(),
+            opened.is_file()
+                && opened.len() == before.len()
+                && opened.dev() == before.dev()
+                && opened.ino() == before.ino(),
             "input changed while opening"
         );
         let mut bytes = Vec::new();
@@ -359,6 +354,7 @@ mod tests {
         assert!(inspect(&snapshot(""), "different-boot").is_err());
         assert!(inspect(&(snapshot("") + &"x".repeat(8192)), BOOT).is_err());
     }
+    #[cfg(unix)]
     #[test]
     fn pin_checks_and_noclobber_apply_to_real_files() {
         let d = tempfile::tempdir().unwrap();
@@ -370,15 +366,12 @@ mod tests {
         let request = d.path().join("request.json");
         fs::write(&request,json!({"schema_version":1,"capture":pin(&cap),"collector":pin(&script),"android_boot_id":BOOT,"serial":"fixture"}).to_string()).unwrap();
         let output = d.path().join("report.json");
-        assert!(validate(&request, &output).is_ok());
+        validate(&request, &output).unwrap();
         assert!(validate(&request, &output).is_err());
         fs::write(&cap, "modified").unwrap();
         assert!(validate(&request, &d.path().join("other.json")).is_err());
-        #[cfg(unix)]
-        {
-            let link = d.path().join("link");
-            std::os::unix::fs::symlink(&script, &link).unwrap();
-            assert!(bounded(&link, 16384).is_err());
-        }
+        let link = d.path().join("link");
+        std::os::unix::fs::symlink(&script, &link).unwrap();
+        assert!(bounded(&link, 16384).is_err());
     }
 }

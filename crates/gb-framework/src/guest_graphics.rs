@@ -262,20 +262,37 @@ mod tests {
             shader_observation: pin(&receipt),
         };
         let out = tmp.path().join("candidate");
-        let report = render(&request, &out).unwrap();
-        assert_eq!(
-            fs::read_to_string(out.join("enable_display.original")).unwrap(),
-            original
-        );
-        assert_eq!(
-            gb_core::hash_file(&out.join("enable_display")).unwrap(),
-            report["patched_sha256"]
-        );
+        // Only the Linux adapter can atomically publish a new directory.
+        #[cfg(target_os = "linux")]
+        {
+            let report = render(&request, &out).unwrap();
+            assert_eq!(
+                fs::read_to_string(out.join("enable_display.original")).unwrap(),
+                original
+            );
+            assert_eq!(
+                gb_core::hash_file(&out.join("enable_display")).unwrap(),
+                report["patched_sha256"]
+            );
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let error = render(&request, &out).unwrap_err();
+            assert!(error.to_string().contains("atomic no-replace publication"));
+            assert!(!out.exists());
+            fs::create_dir(&out).unwrap();
+        }
         assert_eq!(fs::read_to_string(&source).unwrap(), original);
-        assert!(render(&request, &out).is_err());
+        assert_eq!(
+            render(&request, &out).unwrap_err().to_string(),
+            "schema/output guard"
+        );
         fs::write(&source, "changed input\n").unwrap();
         let refused = tmp.path().join("refused");
-        assert!(render(&request, &refused).is_err());
+        assert_eq!(
+            render(&request, &refused).unwrap_err().to_string(),
+            "input hash mismatch"
+        );
         assert!(!refused.exists());
     }
 }

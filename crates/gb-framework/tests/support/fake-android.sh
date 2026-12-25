@@ -1,10 +1,11 @@
 #!/bin/sh
-# Synthetic Android command surface for tests/phone_link_capture.rs. Linked as
+# Synthetic Android command surface for Rust and Python Phone Link tests. Linked as
 # cmd, dumpsys, getprop, logcat and timeout; behaviour comes from FAKE_* only.
 # Output shapes follow AOSP android16-qpr2-release. Unknown calls fail loudly.
 tool=${0##*/}
 target=com.google.ambient.streaming
 refuse() { echo "unexpected fake $tool: $*" >&2; exit 99; }
+absent() { echo "error: no active notification matching key: $1"; exit 1; }
 case "$tool" in
  timeout)
   [ "$1 $2" = "-s KILL" ] || refuse "$@"
@@ -53,6 +54,13 @@ EOF
     echo "package:$target.decoy uid:${FAKE_MAIN}10999"
     [ -z "$FAKE_UID" ] || echo "package:$target uid:$FAKE_UID";;
    "notification get $FAKE_MAIN|$target|1|null|$FAKE_UID")
+    # The Python fixture supplies either a full synthetic record or an
+    # explicit empty value for absence. Unset keeps the default dump below.
+    if [ "${FAKE_NOTIFICATION_RECORD+x}" = x ]; then
+     [ -n "$FAKE_NOTIFICATION_RECORD" ] || absent "$3"
+     printf '%s' "$FAKE_NOTIFICATION_RECORD"
+     exit 0
+    fi
     cat <<EOF
 NotificationRecord(0x00ab12cd: pkg=$target user=UserHandle{$FAKE_MAIN} id=1 tag=null importance=2 key=$3: Notification(channel=device_link_channel_id pri=0))
   uid=$FAKE_UID userId=$FAKE_MAIN
@@ -67,9 +75,7 @@ NotificationRecord(0x00ab12cd: pkg=$target user=UserHandle{$FAKE_MAIN} id=1 tag=
     null
 EOF
     ;;
-   'notification get '*)
-    echo "error: no active notification matching key: $3"
-    exit 1;;
+   'notification get '*) absent "$3";;
    *) refuse "$@";;
   esac;;
  *) refuse "$@";;

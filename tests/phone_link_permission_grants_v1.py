@@ -32,8 +32,8 @@ def block(package=PKG):
 
 class Tests(unittest.TestCase):
  def reduce(self,text,package=PKG,owner='11',nonce=N):
-  command='exec awk -v expected_package="$1" -v owner_user="$2" -v frame_nonce="$3" -f "$4"'
-  r=subprocess.run(['sh','-c',command,'permission-fixture',package,owner,nonce,str(SCRIPT)],input=text,capture_output=True,text=True,timeout=3,env={'PATH':'/usr/bin:/bin','LC_ALL':'C'})
+  command=r'''tr '\000' '\r' | awk -v input_nul_guarded=1 -v expected_package="$1" -v owner_user="$2" -v frame_nonce="$3" -f "$4"'''
+  r=subprocess.run(['bash','-o','pipefail','-c',command,'permission-fixture',package,owner,nonce,str(SCRIPT)],input=text,capture_output=True,text=True,timeout=3,env={'PATH':'/usr/bin:/bin','LC_ALL':'C'})
   self.assertEqual(r.stderr,'');value=json.loads(r.stdout)
   for secret in ('PRIVATE_CONTENT','PRIVATE_METADATA','PRIVATE_QUERY','ab12','flags','userId=','1110128'):
    self.assertNotIn(secret,r.stdout)

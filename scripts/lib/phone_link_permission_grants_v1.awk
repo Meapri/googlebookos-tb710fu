@@ -1,6 +1,9 @@
 # Scalar-only parser for a COMPLETE, single-package dumpsys package stream.
 # Invocation: awk -v expected_package=<one fixed package> -v owner_user=11 \
 #   -v frame_nonce=<32 lowerhex> -f this.awk
+# Direct V1 invocation requires native NUL support. Otherwise, as in V2,
+# use set -o pipefail and LC_ALL=C tr '\000' '\r' | awk -v input_nul_guarded=1 ...
+# Reject any nonzero pipeline status, including tr failure.
 # Producer appends: GB_PHONE_LINK_PERMISSION_END_V1 <nonce> <exit code>
 # Requires a natural top-level boundary after Packages, before that trailer.
 # Reference Settings.java prints bare install rows for system user and explicit
@@ -55,11 +58,13 @@ BEGIN {
     for(i=1;i<=9;i++){names[i]="android.permission."names[i];wanted[names[i]]=1}
     allowed=(expected_package=="com.google.ambient.streaming" || expected_package=="com.google.android.gms")
     trailer="GB_PHONE_LINK_PERMISSION_END_V1 "frame_nonce" ";producer=-1;current_user=-1
+    nul=sprintf("%c",0)
+    if(length(nul)!=1 && input_nul_guarded!="1") { bad=1;exit 2 }
     if(!allowed || owner_user!="11" || length(frame_nonce)!=32 || frame_nonce!~/^[0-9a-f]+$/) { bad=1;exit 2 }
 }
 {
     lines++;bytes+=length($0)+1
-    if(lines>32768 || bytes>4194304 || length($0)>8192 || index($0,"\r") || index($0,sprintf("%c",0))) { bad=1;exit 2 }
+    if(lines>32768 || bytes>4194304 || length($0)>8192 || index($0,"\r") || (length(nul)==1 && index($0,nul))) { bad=1;exit 2 }
     last=$0
     if(index($0,"GB_PHONE_LINK_PERMISSION_END_V1 ")==1) {
         if(complete || index($0,trailer)!=1) { bad=1;next }
