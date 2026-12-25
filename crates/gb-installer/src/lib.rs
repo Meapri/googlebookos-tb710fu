@@ -351,21 +351,30 @@ pub fn prepare(r: Prepare<'_>) -> Result<Plan> {
     verify_device_fingerprint(&target["boot"])?;
     let mut output = BTreeMap::new();
     let mut candidate = BTreeMap::new();
+    let mut leaves = BTreeMap::new();
     for name in PARTITIONS {
         eprintln!("Checking and unpacking {name}");
         let image = unpack(r.package, &images, name, &manifest.images[*name])?;
-        let metadata = Metadata::read(&images.join(&image.filename))?;
+        let image_path = images.join(&image.filename);
+        let metadata = if PERSONALIZED.contains(name) {
+            Metadata::read(&image_path)?
+        } else {
+            Metadata::read_leaf(&image_path)?
+        };
         ensure!(
             metadata.index()? == 0,
             "release contains a non-neutral AVB template; refusing to import its rollback index"
         );
         if PERSONALIZED.contains(name) {
             candidate.insert((*name).into(), metadata);
+        } else {
+            leaves.insert((*name).into(), metadata);
         }
         output.insert((*name).into(), image);
     }
     let rollback = select_rollback(&candidate, &target)?;
     verify_chain_keys(&candidate)?;
+    verify_unsigned_leaves(&candidate, &leaves)?;
     for name in PERSONALIZED {
         let path = images.join(format!("{name}.img"));
         let signed = images.join(format!("{name}.signed.img"));
@@ -409,6 +418,65 @@ pub fn prepare(r: Prepare<'_>) -> Result<Plan> {
         let _ = fs::remove_dir_all(&path);
     })?;
     Ok(plan)
+}
+fn verify_unsigned_leaves(
+    parents: &BTreeMap<String, Metadata>,
+    leaves: &BTreeMap<String, Metadata>,
+) -> Result<()> {
+    let hash_descriptors = |m: &Metadata| -> Result<BTreeMap<String, (u64, String)>> {
+        let mut out = BTreeMap::new();
+        for d in m.info["descriptors"]
+            .as_array()
+            .context("missing AVB descriptors")?
+        {
+            let Some(tag) = d["tag"].as_u64() else {
+                continue;
+            };
+            if tag == 1 || tag == 2 {
+                let name = d["partition"]
+                    .as_str()
+                    .context("missing AVB partition descriptor name")?;
+                let sha = d["sha256"]
+                    .as_str()
+                    .context("missing AVB descriptor digest")?;
+                ensure!(
+                    out.insert(name.into(), (tag, sha.into())).is_none(),
+                    "duplicate AVB hash descriptor: {name}"
+                );
+            }
+        }
+        Ok(out)
+    };
+    let vbmeta = hash_descriptors(&parents["vbmeta"])?;
+    let vbmeta_system = hash_descriptors(&parents["vbmeta_system"])?;
+    for (name, leaf) in leaves {
+        if leaf.info["algorithm_type"] != 0 {
+            continue;
+        }
+        let parent_name = match name.as_str() {
+            "init_boot" | "vendor_boot" | "vendor" => "vbmeta",
+            "system" | "product" | "system_ext" => "vbmeta_system",
+            other => anyhow::bail!("unexpected unsigned leaf partition: {other}"),
+        };
+        let leaf_descriptors = hash_descriptors(leaf)?;
+        ensure!(
+            leaf_descriptors.len() == 1,
+            "unsigned leaf {name} must carry exactly one hash/hashtree descriptor"
+        );
+        let leaf_desc = leaf_descriptors
+            .get(name)
+            .with_context(|| format!("unsigned leaf {name} is missing its own descriptor"))?;
+        let parent_descriptors = if parent_name == "vbmeta" {
+            &vbmeta
+        } else {
+            &vbmeta_system
+        };
+        ensure!(
+            parent_descriptors.get(name) == Some(leaf_desc),
+            "unsigned leaf {name} descriptor does not match signed {parent_name}"
+        );
+    }
+    Ok(())
 }
 fn verify_chain_keys(m: &BTreeMap<String, Metadata>) -> Result<()> {
     let d = &m["vbmeta"].descriptor_bytes;
@@ -753,6 +821,43 @@ mod tests {
         current = json!({"python":"Python 3.12.16","libusb":null});
         assert!(same_tools(&current, &prepared).is_err());
         assert!(same_tools(&prepared, &Value::Null).is_err());
+    }
+    #[test]
+    fn unsigned_leaf_descriptors_must_match_signed_parent() {
+        let mut parents = BTreeMap::from([
+            ("vbmeta".into(), metadata(0)),
+            ("vbmeta_system".into(), metadata(0)),
+        ]);
+        parents.get_mut("vbmeta").unwrap().info["descriptors"] = json!([
+            {"tag": 2, "partition": "init_boot", "sha256": "aaa"},
+            {"tag": 2, "partition": "vendor_boot", "sha256": "bbb"},
+            {"tag": 1, "partition": "vendor", "sha256": "ccc"}
+        ]);
+        parents.get_mut("vbmeta_system").unwrap().info["descriptors"] = json!([
+            {"tag": 1, "partition": "system", "sha256": "ddd"},
+            {"tag": 1, "partition": "product", "sha256": "eee"},
+            {"tag": 1, "partition": "system_ext", "sha256": "fff"}
+        ]);
+        let leaf = |tag: u64, name: &str, sha: &str| {
+            let mut m = metadata(0);
+            m.info["algorithm_type"] = json!(0);
+            m.info["descriptors"] = json!([{"tag": tag, "partition": name, "sha256": sha}]);
+            m
+        };
+        let mut leaves = BTreeMap::from([
+            ("init_boot".into(), leaf(2, "init_boot", "aaa")),
+            ("vendor_boot".into(), leaf(2, "vendor_boot", "bbb")),
+            ("vendor".into(), leaf(1, "vendor", "ccc")),
+            ("system".into(), leaf(1, "system", "ddd")),
+            ("product".into(), leaf(1, "product", "eee")),
+            ("system_ext".into(), leaf(1, "system_ext", "fff")),
+        ]);
+        verify_unsigned_leaves(&parents, &leaves).unwrap();
+        leaves.insert("system".into(), leaf(1, "system", "tampered"));
+        assert!(verify_unsigned_leaves(&parents, &leaves).is_err());
+        // Signed leaves do not trigger the unsigned-leaf parent-descriptor gate.
+        leaves.get_mut("system").unwrap().info["algorithm_type"] = json!(1);
+        verify_unsigned_leaves(&parents, &leaves).unwrap();
     }
     #[test]
     fn malformed_avb_input_returns_an_error() {

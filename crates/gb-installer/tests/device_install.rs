@@ -901,3 +901,232 @@ fn ltbox_export_rejects_changed_programmer_images_and_device_layout() {
     assert!(!f.work.join("ltbox-handoff.json").exists());
     assert!(f.calls().iter().all(|c| c == "read"));
 }
+
+#[test]
+#[ignore = "requires host Python3 and OpenSSL; simulated EDL only"]
+fn unsigned_leaf_images_matching_signed_parents_prepare_and_mismatch_is_rejected() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().to_owned();
+    let package = root.join("package");
+    let device = root.join("device");
+    let work = root.join("work");
+    fs::create_dir(&package).unwrap();
+    fs::create_dir(&device).unwrap();
+    let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../third_party/avb/avbtool.py")
+        .canonicalize()
+        .unwrap();
+    let key = root.join("key.pem");
+    let pubkey = root.join("key.pub");
+    run(
+        "openssl",
+        &[
+            "genrsa".into(),
+            "-out".into(),
+            key.display().to_string(),
+            "2048".into(),
+        ],
+    );
+    avb(
+        &script,
+        &[
+            "extract_public_key".into(),
+            "--key".into(),
+            key.display().to_string(),
+            "--output".into(),
+            pubkey.display().to_string(),
+        ],
+    );
+    // Build boot (signed) and the six leaf partitions with algorithm NONE,
+    // matching the real Alpha 1 R2 release layout.
+    for name in [
+        "boot",
+        "init_boot",
+        "vendor_boot",
+        "vendor",
+        "system",
+        "product",
+        "system_ext",
+    ] {
+        let image = root.join(format!("{name}.img"));
+        fs::write(&image, vec![17_u8; 4096]).unwrap();
+        let mut a = vec![
+            "add_hash_footer".into(),
+            "--image".into(),
+            image.display().to_string(),
+            "--partition_name".into(),
+            name.into(),
+            "--partition_size".into(),
+            "131072".into(),
+            "--salt".into(),
+            "11".into(),
+        ];
+        if name == "boot" {
+            a.extend([
+                "--algorithm".into(),
+                "SHA256_RSA2048".into(),
+                "--key".into(),
+                key.display().to_string(),
+                "--prop".into(),
+                format!(
+                    "com.android.build.boot.fingerprint:{}",
+                    gb_installer::STOCK_BOOT_FINGERPRINT
+                ),
+            ]);
+        } else {
+            a.extend(["--algorithm".into(), "NONE".into()]);
+        }
+        avb(&script, &a);
+    }
+    let mut vbmeta_args = vec![
+        "make_vbmeta_image".into(),
+        "--output".into(),
+        root.join("vbmeta.img").display().to_string(),
+        "--algorithm".into(),
+        "SHA256_RSA2048".into(),
+        "--key".into(),
+        key.display().to_string(),
+        "--padding_size".into(),
+        "4096".into(),
+    ];
+    for (n, l) in [("boot", 3), ("recovery", 1), ("vbmeta_system", 2)] {
+        vbmeta_args.extend([
+            "--chain_partition".into(),
+            format!("{n}:{l}:{}", pubkey.display()),
+        ]);
+    }
+    for leaf in ["init_boot", "vendor_boot", "vendor"] {
+        vbmeta_args.extend([
+            "--include_descriptors_from_image".into(),
+            root.join(format!("{leaf}.img")).display().to_string(),
+        ]);
+    }
+    avb(&script, &vbmeta_args);
+    let mut vbmeta_sys_args = vec![
+        "make_vbmeta_image".into(),
+        "--output".into(),
+        root.join("vbmeta_system.img").display().to_string(),
+        "--algorithm".into(),
+        "SHA256_RSA2048".into(),
+        "--key".into(),
+        key.display().to_string(),
+        "--padding_size".into(),
+        "4096".into(),
+    ];
+    for leaf in ["system", "product", "system_ext"] {
+        vbmeta_sys_args.extend([
+            "--include_descriptors_from_image".into(),
+            root.join(format!("{leaf}.img")).display().to_string(),
+        ]);
+    }
+    avb(&script, &vbmeta_sys_args);
+    let tools = Tools {
+        python: "python3".into(),
+        avbtool: script.clone(),
+        openssl: "openssl".into(),
+    };
+    for (name, index) in [
+        ("vbmeta", 0),
+        ("vbmeta_system", 1772668800),
+        ("boot", 1736035200),
+    ] {
+        tools
+            .resign(
+                &root.join(format!("{name}.img")),
+                &device.join(format!("{name}.img")),
+                &key,
+                index,
+            )
+            .unwrap();
+    }
+    let write_package = |override_system: Option<&Path>| {
+        let mut entries = serde_json::Map::new();
+        for name in gb_installer::PARTITIONS {
+            let image = if *name == "system" {
+                override_system
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| root.join("system.img"))
+            } else {
+                root.join(format!("{name}.img"))
+            };
+            let gz = package.join(format!("{name}.img.gz"));
+            let data = fs::read(&image).unwrap();
+            let mut enc = flate2::GzBuilder::new()
+                .mtime(0)
+                .write(fs::File::create(&gz).unwrap(), flate2::Compression::fast());
+            enc.write_all(&data).unwrap();
+            enc.finish().unwrap();
+            entries.insert(
+                (*name).into(),
+                json!({
+                    "filename": format!("{name}.img.gz"),
+                    "bytes": fs::metadata(&gz).unwrap().len(),
+                    "sha256": hash_file(&gz).unwrap(),
+                    "image_bytes": data.len(),
+                    "image_sha256": hash_file(&image).unwrap(),
+                    "roundtrip_verified": true
+                }),
+            );
+        }
+        fs::write(
+            package.join("manifest.json"),
+            serde_json::to_vec_pretty(&json!({
+                "schema_version": 1,
+                "device": "TB710FU",
+                "images": entries,
+                "metadata": {"installation": {"requires_device_personalization": true}}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    };
+    write_package(None);
+    let edl = Disk::new(&root);
+    let plan = gb_installer::prepare(Prepare {
+        package: &package,
+        work: &work,
+        device: &edl,
+        tools: &tools,
+        root_key: &key,
+        system_key: &key,
+    })
+    .unwrap();
+    assert_eq!(plan.rollback["vbmeta"].value, 0);
+    assert_eq!(plan.rollback["vbmeta_system"].value, 1772668800);
+    assert_eq!(plan.rollback["boot"].value, 1736035200);
+    assert_eq!(plan.images.len(), 9);
+    // Tampering with an unsigned leaf so its descriptor diverges from
+    // vbmeta_system must be rejected.
+    let bad_system = root.join("system-mismatch.img");
+    fs::write(&bad_system, vec![99_u8; 4096]).unwrap();
+    avb(
+        &script,
+        &[
+            "add_hash_footer".into(),
+            "--image".into(),
+            bad_system.display().to_string(),
+            "--partition_name".into(),
+            "system".into(),
+            "--partition_size".into(),
+            "131072".into(),
+            "--salt".into(),
+            "11".into(),
+            "--algorithm".into(),
+            "NONE".into(),
+        ],
+    );
+    write_package(Some(&bad_system));
+    let rejected_work = root.join("work-rejected");
+    assert_rejected(
+        gb_installer::prepare(Prepare {
+            package: &package,
+            work: &rejected_work,
+            device: &edl,
+            tools: &tools,
+            root_key: &key,
+            system_key: &key,
+        }),
+        "unsigned leaf system descriptor does not match signed vbmeta_system",
+    );
+    assert!(!rejected_work.exists());
+}

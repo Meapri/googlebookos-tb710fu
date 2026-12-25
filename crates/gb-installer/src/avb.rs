@@ -28,11 +28,23 @@ pub struct Metadata {
 }
 impl Metadata {
     pub fn read(path: &Path) -> Result<Self> {
+        Self::read_with(path, false)
+    }
+    /// Read a non-personalized leaf partition image whose AVB footer may use
+    /// algorithm NONE (0) when authenticated by a signed parent vbmeta image.
+    pub fn read_leaf(path: &Path) -> Result<Self> {
+        Self::read_with(path, true)
+    }
+    fn read_with(path: &Path, allow_unsigned_leaf: bool) -> Result<Self> {
         let mut f = File::open(path)?;
         let len = f.metadata()?.len();
         ensure!(len >= 256, "truncated AVB image");
         let prefix = read_at(&mut f, 0, 4)?;
         let (offset, footer_size) = if prefix == b"AVB0" {
+            ensure!(
+                !allow_unsigned_leaf,
+                "leaf partition image must carry an AVB footer"
+            );
             (0, None)
         } else {
             let footer = read_at(
@@ -51,10 +63,26 @@ impl Metadata {
             (offset, Some(size))
         };
         let info = gb_partition::avb(&mut f, offset)?;
-        ensure!(
-            info["flags"] == 0 && [1, 2].contains(&info["algorithm_type"].as_u64().unwrap_or(0)),
-            "only verification-enabled SHA256_RSA2048/4096 metadata is supported"
-        );
+        let algorithm = info["algorithm_type"]
+            .as_u64()
+            .context("missing AVB algorithm")?;
+        if allow_unsigned_leaf {
+            ensure!(
+                info["flags"] == 0 && [0, 1, 2].contains(&algorithm),
+                "only verification-enabled NONE or SHA256_RSA2048/4096 leaf metadata is supported"
+            );
+            if algorithm == 0 {
+                ensure!(
+                    info["rollback_index_location"] == 0,
+                    "unsigned leaf AVB metadata must use rollback index location 0"
+                );
+            }
+        } else {
+            ensure!(
+                info["flags"] == 0 && [1, 2].contains(&algorithm),
+                "only verification-enabled SHA256_RSA2048/4096 metadata is supported"
+            );
+        }
         let h = read_at(&mut f, offset, 256)?;
         let auth = u64_at(&h, 12)?;
         let size = 256_u64
@@ -81,9 +109,16 @@ impl Metadata {
                 .context("AVB field out of bounds")?
                 .to_vec())
         };
+        let public_key = section(64, 72)?;
+        if algorithm == 0 {
+            ensure!(
+                public_key.is_empty(),
+                "unsigned leaf AVB metadata must not contain a public key"
+            );
+        }
         Ok(Self {
             offset,
-            public_key: section(64, 72)?,
+            public_key,
             public_key_metadata: section(80, 88)?,
             descriptor_bytes: section(96, 104)?,
             blob,
